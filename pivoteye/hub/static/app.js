@@ -9,7 +9,11 @@
   var state = { layer: "cwsi", passes: [], pass: null, hot: [] };
 
   function $(id) { return document.getElementById(id); }
-  function esc(s) { var d = document.createElement("div"); d.textContent = String(s); return d.innerHTML; }
+  function esc(s) {   // safe in text and in double- or single-quoted attributes
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
   function fmt(tpl, vars) { return tpl.replace(/\{(\w+)\}/g, function (_, k) { return vars[k]; }); }
   function getJSON(url) {
     return fetch(url).then(function (r) { if (!r.ok) { throw new Error(r.status); } return r.json(); });
@@ -100,7 +104,7 @@
   }
   function loadBlight() {
     getJSON("/api/blight?lang=" + L).then(function (b) {
-      $("blight").innerHTML = '<span class="badge risk-' + esc(b.risk) + '">' + esc(b.label) + "</span>";
+      $("blight").innerHTML = '<span class="badge risk-' + esc(String(b.risk).replace(/[^a-z]/g, "")) + '">' + esc(b.label) + "</span>";
     }).catch(function () { $("blight").textContent = S.error; });
   }
   function loadTraps() {

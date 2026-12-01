@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+import time
 import sqlite3
 from datetime import date, datetime, timedelta, UTC
 from pathlib import Path
@@ -14,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from pivoteye.config import FarmConfig
-from pivoteye.geo import cell_of, polar_to_latlon, sectors_in_ring
+from pivoteye.geo import angle_delta, cell_of, polar_to_latlon, sectors_in_ring
 from pivoteye.hub import db
 from pivoteye.hub.blight import blight_risk, day_weather_from_daily
 from pivoteye.hub.growth import growth_stage
@@ -33,6 +34,7 @@ HOTSPOT_METRICS = (("cwsi", True), ("ndvi", False), ("disease_score", True),
                    ("pest_score", True))
 _IMAGE_EXTS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 _ARC_STEPS = 3
+CANOPY_TTL_S = 60.0
 _COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
 
@@ -81,15 +83,22 @@ def _compass(angle: float, lang: str) -> str:
     return t("dir_" + _COMPASS[round(angle / 45.0) % 8], lang)
 
 
-def _directions(cfg: FarmConfig, cells: list[tuple[int, int]], lang: str) -> tuple[str, float, float]:
-    """(text, mean radius m, mean bearing deg) for a group of cells."""
+def _directions(cfg: FarmConfig, cells: list[tuple[int, int]],
+                lang: str) -> tuple[str, float, float | None]:
+    """(text, mean radius m, mean bearing deg or None) for a group of cells.
+
+    The bearing is omitted when the cells span more than 180 degrees (a ring)."""
     radius = sum((r + 0.5) * cfg.cell_m for r, _ in cells) / len(cells)
     sx = sy = 0.0
     for r, s in cells:
         a = math.radians((s + 0.5) / sectors_in_ring(r) * 360.0)
         sx, sy = sx + math.sin(a), sy + math.cos(a)
     bearing = math.degrees(math.atan2(sx, sy)) % 360.0
-    compass = t("bearing", lang, dir=_compass(bearing, lang))
+    spread = max(abs(angle_delta(bearing, (s + 0.5) / sectors_in_ring(r) * 360.0))
+                 for r, s in cells)
+    if spread > 90.0:                     # cells wrap more than 180 degrees around
+        bearing = None
+    compass = t("bearing", lang, dir=_compass(bearing, lang)) if bearing is not None else ""
     if not cfg.tower_radii_m:
         return compass, radius, bearing
     idx = min(range(len(cfg.tower_radii_m)), key=lambda i: abs(cfg.tower_radii_m[i] - radius))
@@ -100,7 +109,7 @@ def _directions(cfg: FarmConfig, cells: list[tuple[int, int]], lang: str) -> tup
         where = t("near_tower", lang, tower=tower)
     else:
         where = t("toward_end" if offset > 0 else "toward_center", lang, tower=tower, m=m)
-    return f"{where} ({compass})", radius, bearing
+    return (f"{where} ({compass})" if compass else where), radius, bearing
 
 
 def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: Path) -> None:
@@ -238,7 +247,7 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
                 "kind": h.kind, "kind_label": t("kind_" + h.kind, lang),
                 "trend": h.trend, "trend_label": t("trend_" + h.trend, lang),
                 "severity": round(h.severity, 4), "directions": text,
-                "radius_m": round(radius, 1), "bearing_deg": round(bearing, 1),
+                "radius_m": round(radius, 1), "bearing_deg": None if bearing is None else round(bearing, 1),
                 "suspected": suspected,
                 "suspected_label": t("suspected", lang) if suspected else None,
                 "labels": labels,
@@ -274,28 +283,33 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
     def local_today() -> date:
         return (datetime.now(UTC) + timedelta(hours=UTC_OFFSET_H)).date()
 
+    canopy_cache: dict = {"at": 0.0, "val": None}
+
     def canopy_means(con, now: datetime) -> tuple[float | None, float, bool]:
-        """(cover % last 7 d, trend pts/week, flowers seen) from smart-unit photos."""
-        rows = con.execute("SELECT ts,meta_json FROM photos WHERE kind='smart' AND ts>=?",
-                           (db.iso(now - timedelta(days=14)),)).fetchall()
+        """(cover % last 7 d, trend pts/week, flowers seen) from smart-unit color photos.
+
+        Filtered and extracted in SQL, and cached for CANOPY_TTL_S seconds.
+        """
+        if canopy_cache["val"] is not None and time.monotonic() - canopy_cache["at"] < CANOPY_TTL_S:
+            return canopy_cache["val"]
+        rows = con.execute(
+            "SELECT ts, json_extract(meta_json,'$.canopy_cover_pct') AS c,"
+            " json_extract(meta_json,'$.flowers') AS f FROM photos"
+            " WHERE kind='smart' AND ts>=? AND json_extract(meta_json,'$.image')='color'",
+            (db.iso(now - timedelta(days=14)),)).fetchall()
         cut = db.iso(now - timedelta(days=7))
-        cur, prev, flowers, seen = [], [], False, set()
+        cur, prev, flowers = [], [], False
         for r in rows:
-            m = _meta(r["meta_json"])
-            cap = m.get("capture_id")
-            if cap:                       # a capture has up to 3 photo rows, same numbers
-                if cap in seen:
-                    continue
-                seen.add(cap)
-            c = _num(m.get("canopy_cover_pct"))
             recent = r["ts"] >= cut
+            c = _num(r["c"])
             if c is not None:
                 (cur if recent else prev).append(c)
-            if recent and (_num(m.get("flowers")) or 0) > 0:
+            if recent and (_num(r["f"]) or 0) > 0:
                 flowers = True
         canopy = sum(cur) / len(cur) if cur else None
         trend = canopy - sum(prev) / len(prev) if cur and prev else 0.0
-        return canopy, trend, flowers
+        canopy_cache.update(at=time.monotonic(), val=(canopy, trend, flowers))
+        return canopy_cache["val"]
 
     def compute_water(lang: str) -> dict:
         now = datetime.now(UTC)

@@ -277,3 +277,60 @@ def test_water_today_without_canopy_photos_estimates_stage(env):
     assert [estimate_stage(d).value for d in (20, 21, 35, 36, 60, 61, 100, 101)] == [
         "pre_emergence", "emergence", "emergence", "canopy_development",
         "canopy_development", "tuber_bulking", "tuber_bulking", "senescence"]
+
+
+def test_all_data_endpoints_ok_on_empty_db(tmp_path):
+    from pivoteye.hub.dashboard import LAYERS
+    client = TestClient(create_app(CFG, tmp_path / "e.db", tmp_path / "d"))
+    for m in LAYERS:
+        r = client.get(f"/api/layers/{m}")
+        assert r.status_code == 200, m
+        assert r.json()["features"] == []
+    for url in ("/api/hotspots", "/api/water/today", "/api/blight", "/api/passes",
+                "/api/traps", "/"):
+        assert client.get(url).status_code == 200, url
+    assert client.get("/api/hotspots").json()["hotspots"] == []
+
+
+def test_hotspot_trend_growing_over_two_passes(tmp_path):
+    db = tmp_path / "g.db"
+    client = TestClient(create_app(CFG, db, tmp_path / "d"))
+    con = hubdb.connect(db)
+    now = hubdb.iso(datetime.now(UTC))
+    for pid, hot in ((1, 3), (2, 7)):
+        con.execute("INSERT INTO passes VALUES(?,?,0,360,359,?)", (pid, now, now))
+        for s in range(sectors_in_ring(5)):
+            con.execute("INSERT INTO cells VALUES(?,?,?,?,?)",
+                        (pid, 5, s, "disease_score", 0.9 if s < hot else 0.05))
+    con.commit()
+    con.close()
+    h = client.get("/api/hotspots?lang=en").json()["hotspots"]
+    assert len(h) == 1 and h[0]["trend"] == "growing" and len(h[0]["cells"]) == 7
+    first = client.get("/api/hotspots?pass_id=1").json()["hotspots"]
+    assert first[0]["trend"] == "new"
+
+
+def test_ring_hotspot_omits_bearing(tmp_path):
+    fs = _fake_season()
+    cfg = load_config(str(ROOT / "farm.example.yaml"))
+    db, data = tmp_path / "f.db", tmp_path / "data"
+    fs.build_season(cfg, db, data)
+    spots = TestClient(create_app(cfg, db, data)).get("/api/hotspots?lang=en").json()["hotspots"]
+    ring = [s for s in spots if s["kind"] == "ring"][0]
+    patch = [s for s in spots if s["kind"] == "patch"][0]
+    assert ring["bearing_deg"] is None and "bearing" not in ring["directions"]
+    assert patch["bearing_deg"] is not None and "bearing" in patch["directions"]
+
+
+def test_js_escapes_quotes_and_canopy_is_cached(env):
+    client, db, _ = env
+    js = client.get("/static/app.js").text
+    assert "&quot;" in js and "&#39;" in js
+    _add_weather(db)
+    assert client.get("/api/water/today").json()["available"] is True
+    con = hubdb.connect(db)
+    con.execute("UPDATE photos SET kind='cheap'")
+    con.commit()
+    con.close()
+    # within the TTL the cached canopy is reused, so the stage is not re-estimated
+    assert client.get("/api/water/today").json()["stage_estimated"] is False
