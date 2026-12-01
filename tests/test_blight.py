@@ -38,7 +38,24 @@ def test_blight_risk_empty():
 
 
 def test_day_weather_from_daily():
-    d = DailyWeather(D0, 20.0, 11.0, 95.0, 60.0, 2.0, 15.0, 7.0)
+    d = DailyWeather(day=D0, tmax_c=20.0, tmin_c=11.0, rh_max=95.0, rh_min=60.0, u2_ms=2.0, rs_mj=15.0, hours_rh90=7.0)
     assert day_weather_from_daily(d) == DayWeather(D0, 11.0, 7.0)
-    assert day_weather_from_daily(DailyWeather(D0, 20.0, None, 95.0, 60.0, 2.0, 15.0, 7.0)) is None
-    assert day_weather_from_daily(DailyWeather(D0, 20.0, 11.0, 95.0, 60.0, 2.0, 15.0, None)) is None
+    assert day_weather_from_daily(DailyWeather(day=D0, tmax_c=20.0, tmin_c=None, rh_max=95.0, rh_min=60.0, u2_ms=2.0, rs_mj=15.0, hours_rh90=7.0)) is None
+    assert day_weather_from_daily(DailyWeather(day=D0, tmax_c=20.0, tmin_c=11.0, rh_max=95.0, rh_min=60.0, u2_ms=2.0, rs_mj=15.0, hours_rh90=None)) is None
+
+
+import pytest
+
+
+@pytest.mark.parametrize("tmin,hours,is_day", [
+    (10.0, 6.0, True),
+    (9.99, 6.0, False),
+    (10.0, 5.99, False),
+])
+def test_hutton_day_boundaries(tmin, hours, is_day):
+    days = [w(0, tmin=tmin, h=hours), w(1, tmin=tmin, h=hours)]
+    assert hutton_periods(days) == ([D0 + timedelta(days=1)] if is_day else [])
+
+
+def test_hutton_three_days_two_period_ends():
+    assert hutton_periods([w(0), w(1), w(2)]) == [D0 + timedelta(days=1), D0 + timedelta(days=2)]
