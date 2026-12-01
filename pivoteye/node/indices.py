@@ -39,10 +39,12 @@ def cwsi(
     """Crop Water Stress Index in [0, 1], or None when the reading is invalid.
 
     Invalid: canopy more than 8 C below air (wet/sprayed canopy) or RH above
-    90% (dew). Default a/b/upper are generic starting values, to be calibrated
+    90% (dew), RH below 0, or any non-finite input (NaN/inf). Default a/b/upper are generic starting values, to be calibrated
     against soil probes in season 1.
     """
-    if canopy_c < air_c - 8 or rh_pct > 90:
+    if not all(math.isfinite(x) for x in (canopy_c, air_c, rh_pct)):
+        return None
+    if canopy_c < air_c - 8 or rh_pct > 90 or rh_pct < 0:
         return None
     lower = a + b * vpd_kpa(air_c, rh_pct)
     denom = upper - lower

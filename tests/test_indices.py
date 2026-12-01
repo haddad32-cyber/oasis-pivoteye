@@ -69,3 +69,22 @@ def test_wet_boundary_is_valid_and_just_beyond_invalid():
 def test_dew_is_invalid():
     assert cwsi(canopy_c=30.0, air_c=30.0, rh_pct=91) is None
     assert cwsi(canopy_c=30.0, air_c=30.0, rh_pct=90) is not None
+
+
+def test_nonfinite_inputs_are_invalid():
+    nan, inf = float("nan"), float("inf")
+    assert cwsi(canopy_c=nan, air_c=30.0, rh_pct=40) is None
+    assert cwsi(canopy_c=30.0, air_c=nan, rh_pct=40) is None
+    assert cwsi(canopy_c=30.0, air_c=30.0, rh_pct=nan) is None
+    for bad in (inf, -inf):
+        assert cwsi(canopy_c=bad, air_c=30.0, rh_pct=40) is None
+        assert cwsi(canopy_c=30.0, air_c=bad, rh_pct=40) is None
+        assert cwsi(canopy_c=30.0, air_c=30.0, rh_pct=bad) is None
+
+
+def test_negative_rh_is_invalid():
+    assert cwsi(canopy_c=30.0, air_c=30.0, rh_pct=-1) is None
+
+
+def test_degenerate_upper_limit_is_invalid():
+    assert cwsi(30, 30, 40, upper=-10) is None
