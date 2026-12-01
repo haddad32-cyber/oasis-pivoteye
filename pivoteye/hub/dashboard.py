@@ -32,6 +32,8 @@ LAYERS = CELL_METRICS + ("canopy", "water_need")
 # (metric, higher_is_worse)
 HOTSPOT_METRICS = (("cwsi", True), ("ndvi", False), ("disease_score", True),
                    ("pest_score", True))
+DETECTION_METRICS = ("disease_score", "pest_score")
+MIN_DETECTION_SCORE = 0.5   # weaker detections are ignored for hot spots (map shows raw)
 _IMAGE_EXTS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 _ARC_STEPS = 3
 CANOPY_TTL_S = 60.0
@@ -132,6 +134,12 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
                            (pass_id, metric)).fetchall()
         return {(r["ring"], r["sector"]): r["value"] for r in rows}
 
+    def hotspot_cells(con, pass_id: int, metric: str) -> dict[tuple[int, int], float]:
+        cells = load_cells(con, pass_id, metric)
+        if metric in DETECTION_METRICS:
+            cells = {c: (v if v >= MIN_DETECTION_SCORE else 0.0) for c, v in cells.items()}
+        return cells
+
     def pass_photos(con, pass_id: int):
         """Unique captures of a pass: (id, ring, sector, meta), color/primary image only."""
         seen, out = set(), []
@@ -219,8 +227,8 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
             prev_id = prev_row[0]
             found = []
             for metric, worse_high in HOTSPOT_METRICS:
-                cur = load_cells(con, pid, metric)
-                prev = load_cells(con, prev_id, metric) if prev_id is not None else None
+                cur = hotspot_cells(con, pid, metric)
+                prev = hotspot_cells(con, prev_id, metric) if prev_id is not None else None
                 found += find_hotspots(cur, prev or None, worse_high, metric=metric)
             found.sort(key=lambda h: h.severity, reverse=True)
             photos = pass_photos(con, pid) if found else []

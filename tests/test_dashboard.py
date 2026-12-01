@@ -334,3 +334,24 @@ def test_js_escapes_quotes_and_canopy_is_cached(env):
     con.close()
     # within the TTL the cached canopy is reused, so the stage is not re-estimated
     assert client.get("/api/water/today").json()["stage_estimated"] is False
+
+
+def test_weak_detections_do_not_make_hotspots(tmp_path):
+    db = tmp_path / "w.db"
+    client = TestClient(create_app(CFG, db, tmp_path / "d"))
+    con = hubdb.connect(db)
+    now = hubdb.iso(datetime.now(UTC))
+    con.execute("INSERT INTO passes VALUES(1,?,0,360,359,?)", (now, now))
+    for ring in (4, 5, 6):
+        for s in range(sectors_in_ring(ring)):
+            weak = ring == 5 and s < 6            # scores 0.45: below the 0.5 cut-off
+            strong = ring == 6 and s < 4
+            v = 0.45 if weak else 0.8 if strong else 0.02
+            con.execute("INSERT INTO cells VALUES(1,?,?,?,?)", (ring, s, "pest_score", v))
+    con.commit()
+    con.close()
+    spots = client.get("/api/hotspots?lang=en").json()["hotspots"]
+    assert len(spots) == 1
+    assert {(c["ring"], c["sector"]) for c in spots[0]["cells"]} == {(6, s) for s in range(4)}
+    layer = client.get("/api/layers/pest_score").json()["features"]
+    assert any(f["properties"]["value"] == 0.45 for f in layer)   # map keeps raw values

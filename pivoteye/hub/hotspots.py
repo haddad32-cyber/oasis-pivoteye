@@ -10,6 +10,9 @@ from pivoteye.geo import sectors_in_ring
 Cell = tuple[int, int]
 MIN_THRESHOLD = 0.05   # a perfectly uniform field must flag nothing
 RING_FRACTION = 0.6
+MAD_TO_SIGMA = 1.4826  # MAD x this = standard deviation for normal noise
+MIN_GROUP_CELLS = 2    # a lone flagged cell is noise, not a hot spot
+MIN_RING_CELLS = 6     # a "ring" (sprinkler fault) needs at least this many cells
 
 
 @dataclass
@@ -30,7 +33,7 @@ def _flag_by_field(values: dict[Cell, float], higher_is_worse: bool, z: float) -
         return set()
     med = statistics.median(values.values())
     mad = statistics.median(abs(v - med) for v in values.values())
-    limit = max(z * mad, MIN_THRESHOLD)
+    limit = max(z * MAD_TO_SIGMA * mad, MIN_THRESHOLD)
     return {c for c, v in values.items() if _worse(v, med, higher_is_worse) > limit}
 
 
@@ -72,7 +75,9 @@ def _group(flagged: set[Cell]) -> list[list[Cell]]:
 
 
 def _is_ring(group: list[Cell]) -> bool:
-    """>= 60% of the sectors of one ring (or of each of two adjacent rings)."""
+    """>= MIN_RING_CELLS cells and >= 60% of the sectors of one ring."""
+    if len(group) < MIN_RING_CELLS:
+        return False
     count: dict[int, int] = {}
     for r, _ in group:
         count[r] = count.get(r, 0) + 1
@@ -83,16 +88,19 @@ def find_hotspots(
     current: dict[Cell, float],
     previous: dict[Cell, float] | None,
     higher_is_worse: bool,
-    z: float = 2.0,
+    z: float = 3.0,
     jump: float = 0.15,
     metric: str = "",
+    max_spots: int = 10,
 ) -> list[Hotspot]:
-    """Hot spots in a field grid, worst first.
+    """Hot spots in a field grid, worst first, at most `max_spots`.
 
     A cell is flagged when it is worse than the field median by more than
-    max(z * MAD, 0.05), or worse than the same cell in `previous` by more than `jump`.
-    Touching flagged cells form one hot spot; one that fills most of a ring is a
-    "ring" (sprinkler fault), else a "patch".
+    max(z * 1.4826 * MAD, 0.05) (z robust sigmas), or worse than the same cell in
+    `previous` by more than `jump`. Touching flagged cells form one hot spot;
+    groups of fewer than MIN_GROUP_CELLS cells are dropped. A group of at least
+    MIN_RING_CELLS that fills most of a ring is a "ring" (sprinkler fault), else
+    a "patch".
     """
     if not current:
         return []
@@ -110,6 +118,8 @@ def find_hotspots(
 
     spots = []
     for g in _group(flagged):
+        if len(g) < MIN_GROUP_CELLS:
+            continue
         hit = {prev_index[c] for c in g if c in prev_index}
         if not hit:
             trend = "new"
@@ -119,4 +129,4 @@ def find_hotspots(
         sev = sum(abs(current[c] - med) for c in g) / len(g)
         spots.append(Hotspot(g, metric, sev, "ring" if _is_ring(g) else "patch", trend))
     spots.sort(key=lambda h: h.severity, reverse=True)
-    return spots
+    return spots[:max_spots]

@@ -36,10 +36,10 @@ def test_dry_ring_is_sprinkler_fault():
 
 def test_lower_is_worse_direction():
     cur = field(range(10, 20), 0.7)
-    cur[(12, 5)] = 0.2
+    cur[(12, 5)] = cur[(12, 6)] = 0.2
     hs = find_hotspots(cur, None, higher_is_worse=False)
-    assert [h.cells for h in hs] == [[(12, 5)]]
-    cur[(12, 5)] = 0.95  # better than the field: not a hot spot
+    assert [h.cells for h in hs] == [[(12, 5), (12, 6)]]
+    cur[(12, 5)] = cur[(12, 6)] = 0.95  # better than the field: not a hot spot
     assert find_hotspots(cur, None, higher_is_worse=False) == []
 
 
@@ -47,11 +47,12 @@ def test_worse_than_last_pass_flagged():
     # noisy field (MAD 0.1) so the median rule needs a deviation > 0.2
     cur = {c: (0.1, 0.2, 0.3)[c[1] % 3] for c in field(range(10, 14))}
     prev = dict(cur)
-    cur[(11, 4)] = 0.35  # deviates 0.15 from the median: not flagged on its own
-    prev[(11, 4)] = 0.1  # but jumped 0.25 since last pass
+    for c in ((11, 4), (11, 5)):
+        cur[c] = 0.35  # deviates 0.15 from the median: not flagged on its own
+        prev[c] = 0.1  # but jumped 0.25 since last pass
     assert find_hotspots(cur, None, higher_is_worse=True) == []
     hs = find_hotspots(cur, prev, higher_is_worse=True)
-    assert len(hs) == 1 and hs[0].cells == [(11, 4)]
+    assert len(hs) == 1 and hs[0].cells == [(11, 4), (11, 5)]
 
 
 def test_patch_across_sector_wrap_is_one_group():
@@ -77,9 +78,9 @@ def test_cross_ring_touch_groups_diagonal_cells():
     cur = field(range(10, 20))
     cur[(15, 20)] = 0.8
     cur[(16, 21)] = 0.8  # angular spans overlap
-    cur[(18, 40)] = 0.8  # far away: its own group
+    cur[(18, 40)] = cur[(18, 41)] = cur[(18, 42)] = 0.8  # far away: its own group
     hs = find_hotspots(cur, None, higher_is_worse=True)
-    assert sorted(len(h.cells) for h in hs) == [1, 2]
+    assert sorted(len(h.cells) for h in hs) == [2, 3]
 
 
 def test_trend_growing_stable_shrinking_new():
@@ -101,11 +102,47 @@ def test_trend_growing_stable_shrinking_new():
 
 def test_sorted_by_severity_desc():
     cur = field(range(10, 20))
-    cur[(12, 3)] = 0.5
-    cur[(17, 40)] = 0.9
+    cur[(12, 3)] = cur[(12, 4)] = 0.5
+    cur[(17, 40)] = cur[(17, 41)] = 0.9
     hs = find_hotspots(cur, None, higher_is_worse=True)
-    assert [h.cells for h in hs] == [[(17, 40)], [(12, 3)]]
+    assert [h.cells for h in hs] == [[(17, 40), (17, 41)], [(12, 3), (12, 4)]]
 
 
 def test_empty_input():
     assert find_hotspots({}, None, higher_is_worse=True) == []
+
+
+# ---- false-alarm guards (final review I4) ------------------------------------
+
+def test_noise_field_gives_few_hotspots():
+    import random
+    rng = random.Random(1)
+    for seed in range(5):
+        rng.seed(seed)
+        cur = {c: rng.gauss(0.35, 0.08) for c in field(range(10, 13))}
+        assert len(find_hotspots(cur, None, higher_is_worse=True)) <= 2, seed
+
+
+def test_singleton_is_dropped():
+    cur = field(range(10, 20))
+    cur[(12, 5)] = 0.9
+    assert find_hotspots(cur, None, higher_is_worse=True) == []
+
+
+def test_two_cells_in_ring_zero_are_not_a_ring():
+    cur = field(range(0, 10))
+    cur[(0, 0)] = cur[(0, 1)] = 0.9          # 2 of 3 sectors of ring 0
+    hs = find_hotspots(cur, None, higher_is_worse=True)
+    assert len(hs) == 1 and hs[0].kind == "patch"
+
+
+def test_capped_to_top_ten():
+    cur = field(range(20, 22))
+    n = sectors_in_ring(20)
+    for k in range(15):                        # 15 separate 2-cell groups
+        s = k * 8
+        cur[(20, s)] = cur[(20, s + 1)] = 0.5 + k * 0.01
+    hs = find_hotspots(cur, None, higher_is_worse=True)
+    assert len(hs) == 10 and n > 120
+    assert hs[0].severity >= hs[-1].severity
+    assert len(find_hotspots(cur, None, higher_is_worse=True, max_spots=3)) == 3
