@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 import sqlite3
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, UTC
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from pydantic import BaseModel
 
 from pivoteye.config import FarmConfig, load_config
 from pivoteye.hub import db
+from pivoteye.hub.dashboard import register_dashboard
 from pivoteye.hub.passes import PassState, assign_pass
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
@@ -24,6 +27,46 @@ _IMAGES = ("color", "nir", "thermal")
 _KINDS = ("smart", "cheap", "trap")
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png")
 _MAX_ID = 128
+WORKER_INTERVAL_S = 60.0
+log = logging.getLogger(__name__)
+
+
+class NullDetector:
+    """Used when no ONNX model is installed: finds nothing."""
+
+    def detect(self, img):
+        return []
+
+
+def make_detector(cfg: FarmConfig, data_dir: Path):
+    """OnnxDetector if <data_dir>/../models/disease.onnx (or $PIVOTEYE_MODEL) and its
+    labels.txt exist and load, else NullDetector."""
+    model = Path(os.environ.get("PIVOTEYE_MODEL") or Path(data_dir).parent / "models" / "disease.onnx")
+    labels = model.with_name("labels.txt")
+    if model.is_file() and labels.is_file():
+        try:
+            from pivoteye.hub.disease import OnnxDetector
+            names = [x.strip() for x in labels.read_text(encoding="utf-8").splitlines() if x.strip()]
+            return OnnxDetector(model, names, suspected=not cfg.disease_model_is_field_trained)
+        except Exception:
+            log.exception("could not load disease model %s; running without it", model)
+    return NullDetector()
+
+
+def _worker_loop(cfg: FarmConfig, db_path: Path, data_dir: Path, stop: threading.Event,
+                 interval: float) -> None:
+    from pivoteye.hub.worker import process_new
+    detector = make_detector(cfg, data_dir)
+    while not stop.is_set():
+        try:
+            con = db.connect(db_path)
+            try:
+                process_new(con, detector, cfg, data_dir)
+            finally:
+                con.close()
+        except Exception:
+            log.exception("background worker pass failed")
+        stop.wait(interval)
 
 
 def end_tower_id(cfg: FarmConfig) -> str | None:
@@ -63,7 +106,8 @@ class SoilReading(BaseModel):
     ts: str | None = None
 
 
-def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path) -> FastAPI:
+def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path,
+               start_worker: bool = False) -> FastAPI:
     db_path, data_dir = Path(db_path), Path(data_dir)
     db.init_db(db_path)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -71,7 +115,24 @@ def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path) -> FastAPI:
     # Handlers are plain `def` (run in the threadpool); the lock serialises pass
     # bookkeeping within this process and BEGIN IMMEDIATE does so across processes.
     lock = threading.Lock()
-    app = FastAPI(title="PivotEye hub")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        stop = threading.Event()
+        thread = None
+        if start_worker:
+            thread = threading.Thread(
+                target=_worker_loop, name="pivoteye-worker", daemon=True,
+                args=(cfg, db_path, data_dir, stop, WORKER_INTERVAL_S))
+            thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            if thread is not None:
+                thread.join(timeout=5)
+
+    app = FastAPI(title="PivotEye hub", lifespan=lifespan)
 
     @app.post("/api/upload", status_code=201)
     def upload(file: UploadFile = File(...), meta: str = Form(...)):
@@ -174,6 +235,7 @@ def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path) -> FastAPI:
             con.close()
         return {"ok": True}
 
+    register_dashboard(app, cfg, db_path, data_dir)
     return app
 
 
@@ -183,7 +245,8 @@ def _app_from_env() -> FastAPI | None:
         return None
     return create_app(load_config(cfg_path),
                       Path(os.environ.get("PIVOTEYE_DB", "data/hub.db")),
-                      Path(os.environ.get("PIVOTEYE_DATA", "data")))
+                      Path(os.environ.get("PIVOTEYE_DATA", "data")),
+                      start_worker=True)
 
 
 app = _app_from_env()

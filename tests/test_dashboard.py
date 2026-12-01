@@ -1,0 +1,225 @@
+import importlib.util
+import json
+import threading
+from datetime import date, datetime, timedelta, UTC
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from pivoteye.config import FarmConfig, UnitConfig, load_config
+from pivoteye.geo import sectors_in_ring
+from pivoteye.hub import db as hubdb
+from pivoteye.hub import i18n
+from pivoteye.hub.app import create_app
+from pivoteye.hub.grid import aggregate_pass
+
+ROOT = Path(__file__).resolve().parent.parent
+SUSPECTED_AR = "مشتبه به — يرجى الفحص"
+SUSPECTED_EN = "suspected — please check"
+
+CFG = FarmConfig(
+    center_lat=30.4, center_lon=30.2, pivot_length_m=100, cell_m=10,
+    units=[UnitConfig("smart-1", "smart", 50.0), UnitConfig("trap-1", "trap", 0.0)],
+    hub_url="http://hub.local:8000", mm_at_100pct=4.0, planting_date=date(2026, 10, 15),
+    tower_radii_m=[25.0, 50.0, 75.0, 100.0], elevation_m=30.0,
+)
+
+
+def _fake_season():
+    spec = importlib.util.spec_from_file_location("fake_season", ROOT / "scripts" / "fake_season.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def env(tmp_path):
+    """Small field (100 m radius), uniform vigour, one blight patch near tower 3."""
+    db, data = tmp_path / "hub.db", tmp_path / "data"
+    client = TestClient(create_app(CFG, db, data))
+    (data / "photos").mkdir(parents=True)
+    placeholder = data / "photos" / "placeholder.jpg"
+    placeholder.write_bytes(b"\xff\xd8JPEGBYTES")
+    con = hubdb.connect(db)
+    now = datetime.now(UTC)
+    con.execute("INSERT INTO passes VALUES(1,?,0,360,359,?)", (hubdb.iso(now), hubdb.iso(now)))
+    n = 0
+    for ring in range(10):
+        count = sectors_in_ring(ring)
+        for sector in range(count):
+            angle = (sector + 0.5) / count * 360
+            blight = ring == 8 and abs(angle - 90) < 25   # radius 85 m: tower 3 (75 m) + 10 m
+            meta = {"unit_id": "smart-1", "kind": "smart", "capture_id": f"p-{n}",
+                    "image": "color", "cwsi": 0.3, "ndvi_mean": 0.7, "pest_score": 0.0,
+                    "disease_score": 0.9 if blight else 0.05, "canopy_cover_pct": 60.0}
+            if blight:
+                meta["detections"] = [{"label": "late_blight", "score": 0.9, "box": [0, 0, 5, 5],
+                                       "suspected": True, "crop": None}]
+            con.execute(
+                "INSERT INTO photos(id,unit_id,kind,ts,angle,radius_m,pass_id,path,meta_json)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (f"p-{n}", "smart-1", "smart", hubdb.iso(now), angle, (ring + 0.5) * 10, 1,
+                 str(placeholder), json.dumps(meta)))
+            n += 1
+    con.commit()
+    aggregate_pass(con, 1, CFG.cell_m)
+    con.close()
+    return client, db, data
+
+
+def test_layer_geojson_has_cells(env):
+    client, _, _ = env
+    gj = client.get("/api/layers/disease_score").json()
+    assert gj["type"] == "FeatureCollection"
+    feats = gj["features"]
+    assert len(feats) > 100
+    f = feats[0]
+    assert f["geometry"]["type"] == "Polygon"
+    ring0 = f["geometry"]["coordinates"][0]
+    assert ring0[0] == ring0[-1]
+    for k in ("ring", "sector", "value", "a0", "a1", "r0", "r1"):
+        assert k in f["properties"]
+    assert any(x["properties"]["value"] > 0.5 for x in feats)
+    assert client.get("/api/layers/nonsense").status_code == 404
+
+
+def test_hotspots_include_directions(env):
+    client, _, _ = env
+    spots = client.get("/api/hotspots?lang=en").json()["hotspots"]
+    blight = [s for s in spots if s["metric"] == "disease_score"]
+    assert blight
+    text = blight[0]["directions"]
+    assert "Tower 3" in text and "about 10 m toward the end" in text
+    assert blight[0]["photos"] and blight[0]["photos"][0].startswith("/photos/")
+    ar = client.get("/api/hotspots?lang=ar").json()["hotspots"]
+    assert "البرج 3" in [s for s in ar if s["metric"] == "disease_score"][0]["directions"]
+
+
+def test_arabic_page_is_rtl(env):
+    client, _, _ = env
+    html = client.get("/").text            # default language is Arabic
+    assert '<html lang="ar" dir="rtl">' in html
+    assert '<html lang="en" dir="ltr">' in client.get("/?lang=en").text
+
+
+def test_suspected_label_shown(env):
+    client, _, _ = env
+    ar = client.get("/api/hotspots?lang=ar").json()["hotspots"]
+    b = [s for s in ar if s["metric"] == "disease_score"][0]
+    assert b["suspected"] is True and b["suspected_label"] == SUSPECTED_AR
+    en = client.get("/api/hotspots?lang=en").json()["hotspots"]
+    assert [s for s in en if s["metric"] == "disease_score"][0]["suspected_label"] == SUSPECTED_EN
+    assert i18n.t("suspected", "ar") == SUSPECTED_AR
+    assert i18n.t("suspected", "en") == SUSPECTED_EN
+
+
+def test_water_unavailable_when_weather_fields_missing(env):
+    client, db, _ = env
+    r = client.get("/api/water/today")          # no weather rows at all
+    assert r.status_code == 200 and r.json()["available"] is False
+    con = hubdb.connect(db)
+    y = datetime.now(UTC) - timedelta(days=1)
+    con.execute("INSERT INTO weather(ts,temp_c) VALUES(?,?)", (hubdb.iso(y), 20.0))
+    con.commit()
+    con.close()
+    r = client.get("/api/water/today?lang=ar")  # rows exist but RH, wind, solar are None
+    assert r.status_code == 200
+    assert r.json()["available"] is False and r.json()["reason"]
+
+
+def test_water_advice_with_full_weather(env):
+    client, db, _ = env
+    con = hubdb.connect(db)
+    start = datetime.now(UTC) - timedelta(days=3)
+    for h in range(72):
+        con.execute("INSERT INTO weather VALUES(?,?,?,?,?,?)",
+                    (hubdb.iso(start + timedelta(hours=h)), 15 + (h % 24) / 2, 40 + (h % 24),
+                     2.0, 600.0, 0.0))
+    con.execute("INSERT INTO soil VALUES(?,?,?)", (hubdb.iso(datetime.now(UTC)), "p1", 14.0))
+    con.commit()
+    con.close()
+    j = client.get("/api/water/today").json()
+    assert j["available"] is True
+    assert j["mm"] > 0 and j["pivot_percent"] and j["stage"]
+
+
+def test_photo_endpoint_serves_and_rejects(env):
+    client, _, _ = env
+    ok = client.get("/photos/p-3")
+    assert ok.status_code == 200 and ok.content.startswith(b"\xff\xd8")
+    assert client.get("/photos/nope").status_code == 404
+    assert client.get("/photos/..%2F..%2Fhub.db").status_code == 404
+    assert client.get("/photos/../../etc/passwd").status_code == 404
+
+
+def test_photo_outside_data_dir_rejected(env, tmp_path):
+    client, db, _ = env
+    secret = tmp_path / "secret.jpg"
+    secret.write_bytes(b"x")
+    con = hubdb.connect(db)
+    con.execute("UPDATE photos SET path=? WHERE id='p-1'", (str(secret),))
+    con.commit()
+    con.close()
+    assert client.get("/photos/p-1").status_code == 404
+
+
+def test_no_external_urls_in_page_assets(env):
+    client, _, _ = env
+    for url in ("/?lang=en", "/static/app.js"):
+        body = client.get(url).text
+        assert "http://" not in body and "https://" not in body, url
+
+
+def test_passes_blight_traps_endpoints(env):
+    client, db, _ = env
+    assert client.get("/api/passes").json()[0]["pass_id"] == 1
+    assert client.get("/api/blight").json()["risk"] in ("unknown", "low", "medium", "high")
+    con = hubdb.connect(db)
+    con.execute("INSERT INTO trap_counts VALUES(?,?,?)",
+                (hubdb.iso(datetime.now(UTC)), "trap-1", 7))
+    con.commit()
+    con.close()
+    t = client.get("/api/traps").json()
+    assert len(t["days"]) == 14 and sum(t["units"]["trap-1"]) == 7
+
+
+def _worker_threads():
+    return [t for t in threading.enumerate() if t.name == "pivoteye-worker"]
+
+
+def test_worker_disabled_by_default(tmp_path):
+    with TestClient(create_app(CFG, tmp_path / "h.db", tmp_path / "d")) as c:
+        c.get("/api/passes")
+        assert _worker_threads() == []
+
+
+def test_worker_survives_exceptions_and_stops(tmp_path, monkeypatch):
+    import time
+    from pivoteye.hub import app as app_mod, worker
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(worker, "process_new", boom)
+    monkeypatch.setattr(app_mod, "WORKER_INTERVAL_S", 0.02)
+    with TestClient(create_app(CFG, tmp_path / "h.db", tmp_path / "d", start_worker=True)):
+        deadline = time.time() + 3
+        while len(calls) < 3 and time.time() < deadline:
+            time.sleep(0.02)
+        assert len(calls) >= 3 and len(_worker_threads()) == 1   # kept looping after errors
+    assert _worker_threads() == []
+
+
+def test_fake_season_shows_ring_and_patch(tmp_path):
+    fs = _fake_season()
+    cfg = load_config(str(ROOT / "farm.example.yaml"))
+    db, data = tmp_path / "f.db", tmp_path / "data"
+    fs.build_season(cfg, db, data)
+    client = TestClient(create_app(cfg, db, data))
+    spots = client.get("/api/hotspots?lang=en").json()["hotspots"]
+    assert any(s["kind"] == "ring" and s["metric"] == "cwsi" for s in spots)
+    assert any(s["metric"] == "disease_score" and s["kind"] == "patch" for s in spots)
+    assert client.get("/api/water/today").json()["available"] is True

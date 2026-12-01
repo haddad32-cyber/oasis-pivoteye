@@ -1,0 +1,16 @@
+[Unit]
+Description=PivotEye hub (FastAPI dashboard and ingest)
+After=network.target
+
+[Service]
+Environment=PIVOTEYE_CONFIG=/etc/pivoteye/farm.yaml
+Environment=PIVOTEYE_DB=/var/lib/pivoteye/hub.db
+Environment=PIVOTEYE_DATA=/var/lib/pivoteye/data
+Environment=PIVOTEYE_MODEL=/opt/pivoteye/models/disease.onnx
+WorkingDirectory=/opt/pivoteye
+ExecStart=/opt/pivoteye/.venv/bin/uvicorn pivoteye.hub.app:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
