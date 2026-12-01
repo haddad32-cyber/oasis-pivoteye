@@ -100,3 +100,90 @@ def test_prune_counts_pending_but_spares_it(tmp_path):
     ob.prune()
     assert list((tmp_path / "ob" / "sent").iterdir()) == []
     assert len(list((tmp_path / "ob" / "pending").glob("*.jpg"))) == 1
+
+
+# ---- crash-recovery tests ----
+import logging
+
+
+def _ob(tmp_path):
+    return Outbox(tmp_path / "ob", max_bytes=10**6)
+
+
+def test_split_flush_state_is_finished_not_wedged(tmp_path):
+    # power cut after data moved to sent/ but before sidecar moved
+    ob = _ob(tmp_path)
+    a = ob.add(_mk(tmp_path, "a.jpg"), {"n": 0})
+    ob.add(_mk(tmp_path, "b.jpg"), {"n": 1})
+    root = tmp_path / "ob"
+    data = next((root / "pending").glob(f"{a}_*"))
+    data.rename(root / "sent" / data.name)
+    seen = []
+    assert _ob(tmp_path).flush(lambda p, m: seen.append(m["n"]) or True) == 1
+    assert seen == [1]
+    assert (root / "sent" / f"{a}.json").exists()
+    assert not (root / "pending" / f"{a}.json").exists()
+
+
+def test_split_state_handled_by_flush_without_restart(tmp_path):
+    ob = _ob(tmp_path)
+    a = ob.add(_mk(tmp_path, "a.jpg"), {"n": 0})
+    ob.add(_mk(tmp_path, "b.jpg"), {"n": 1})
+    root = tmp_path / "ob"
+    data = next((root / "pending").glob(f"{a}_*"))
+    data.rename(root / "sent" / data.name)
+    assert ob.flush(lambda p, m: True) == 1
+
+
+def test_bad_sidecar_is_quarantined_and_does_not_block(tmp_path):
+    ob = _ob(tmp_path)
+    root = tmp_path / "ob"
+    (root / "pending" / "00000000000000000001.json").write_text("{not json")
+    ob.add(_mk(tmp_path, "a.jpg"), {"n": 7})
+    seen = []
+    assert ob.flush(lambda p, m: seen.append(m["n"]) or True) == 1
+    assert seen == [7]
+    assert not (root / "pending" / "00000000000000000001.json").exists()
+    assert any((root / "bad").iterdir())
+
+
+def test_startup_recovers_orphans_and_stale_tmp(tmp_path):
+    ob = _ob(tmp_path)
+    root = tmp_path / "ob"
+    ob.add(_mk(tmp_path, "keep.jpg"), {"n": 1})
+    orphan = root / "pending" / "00000000000000000005_lost.jpg"
+    orphan.write_bytes(b"photo")
+    (root / "pending" / "00000000000000000006.tmp").write_text("{")
+    (root / "pending" / "00000000000000000007_x.jpg.part").write_bytes(b"half")
+    (root / "pending" / "00000000000000000008.json").write_text(
+        '{"meta": {}, "original_name": "g.jpg", "file": "00000000000000000008_g.jpg"}')  # data never arrived
+    ob2 = _ob(tmp_path)
+    assert not list((root / "pending").glob("*.tmp"))
+    assert not list((root / "pending").glob("*.part"))
+    sent = []
+    assert ob2.flush(lambda p, m: sent.append(p.name) or True) == 2
+    assert "00000000000000000005_lost.jpg" in sent  # orphan adopted, not lost
+    assert orphan.exists() is False and (root / "sent" / orphan.name).exists()
+
+
+def test_send_exception_and_bad_sidecar_are_logged(tmp_path, caplog):
+    ob = _ob(tmp_path)
+    item = ob.add(_mk(tmp_path, "a.jpg"), {})
+    (tmp_path / "ob" / "pending" / "00000000000000000001.json").write_text("zzz")
+
+    def send(p, m):
+        raise OSError("wifi down")
+
+    with caplog.at_level(logging.WARNING):
+        assert ob.flush(send) == 0
+    text = caplog.text
+    assert item in text and "00000000000000000001" in text
+
+
+def test_id_counter_seeded_from_existing_ids(tmp_path):
+    ob = _ob(tmp_path)
+    root = tmp_path / "ob"
+    future = "09999999999999999999"
+    (root / "sent" / f"{future}.json").write_text("{}")
+    new = _ob(tmp_path).add(_mk(tmp_path, "a.jpg"), {})
+    assert new > future

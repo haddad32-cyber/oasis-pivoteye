@@ -2,12 +2,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import threading
 import time
 from pathlib import Path
 from typing import Callable
+
+log = logging.getLogger(__name__)
+_ID_LEN = 20
+
+
+def _id_of(name: str) -> str | None:
+    head = name[:_ID_LEN]
+    return head if len(head) == _ID_LEN and head.isdigit() else None
 
 
 class Outbox:
@@ -16,51 +25,119 @@ class Outbox:
         self.max_bytes = max_bytes
         self.pending = self.root / "pending"
         self.sent = self.root / "sent"
-        self.pending.mkdir(parents=True, exist_ok=True)
-        self.sent.mkdir(parents=True, exist_ok=True)
+        self.bad = self.root / "bad"
+        for d in (self.pending, self.sent, self.bad):
+            d.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._last = 0
+        self._seed_counter()
+        self._recover()
+
+    # ---- ids ----
+    def _seed_counter(self) -> None:
+        # keep ids ordered even if the clock went backwards after a reboot
+        for d in (self.pending, self.sent, self.bad):
+            for p in d.iterdir():
+                i = _id_of(p.name)
+                if i is not None:
+                    self._last = max(self._last, int(i))
 
     def _new_id(self) -> str:
-        # Zero-padded ns timestamp: sorts chronologically; forced strictly
-        # increasing so same-millisecond adds stay unique and ordered.
         with self._lock:
-            now = time.time_ns()
-            self._last = max(now, self._last + 1)
-            return f"{self._last:020d}"
+            self._last = max(time.time_ns(), self._last + 1)
+            return f"{self._last:0{_ID_LEN}d}"
 
+    # ---- helpers ----
+    @staticmethod
+    def _is_sidecar(p: Path) -> bool:
+        return p.suffix == ".json" and "_" not in p.stem
+
+    def _sidecars(self, folder: Path) -> list[Path]:
+        return sorted(p for p in folder.glob("*.json") if self._is_sidecar(p))
+
+    def _write_sidecar(self, side: Path, info: dict) -> None:
+        tmp = side.with_suffix(".tmp")
+        with open(tmp, "w") as f:
+            f.write(json.dumps(info))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, side)
+
+    def _quarantine(self, side: Path, why: str) -> None:
+        log.warning("outbox: quarantining sidecar %s: %s", side.name, why)
+        try:
+            os.replace(side, self.bad / side.name)
+        except OSError:
+            log.exception("outbox: could not quarantine %s", side.name)
+
+    def _recover(self) -> None:
+        """Reconcile after a crash/power loss. Never deletes photo data."""
+        for p in self.pending.iterdir():
+            if p.suffix in (".tmp", ".part"):
+                log.warning("outbox: removing stale %s", p.name)
+                p.unlink()
+        sides = {p.stem for p in self._sidecars(self.pending)}
+        for p in sorted(self.pending.iterdir()):
+            i = _id_of(p.name)
+            if i is None or self._is_sidecar(p) or i in sides:
+                continue
+            log.warning("outbox: adopting sidecar-less file %s", p.name)
+            self._write_sidecar(self.pending / f"{i}.json", {
+                "meta": {}, "original_name": p.name[_ID_LEN + 1:], "file": p.name})
+        self._repair_sidecars()
+
+    def _repair_sidecars(self) -> None:
+        for side in self._sidecars(self.pending):
+            self._check_sidecar(side)
+
+    def _check_sidecar(self, side: Path) -> dict | None:
+        """Return info if the item is intact and pending; fix or quarantine otherwise."""
+        try:
+            info = json.loads(side.read_text())
+            name = info["file"]
+            info["meta"]
+        except Exception as e:
+            self._quarantine(side, f"unreadable ({e!r})")
+            return None
+        if (self.pending / name).exists():
+            return info
+        if (self.sent / name).exists():  # crash mid-flush: finish the move
+            log.warning("outbox: finishing interrupted flush of %s", side.stem)
+            os.replace(side, self.sent / side.name)
+        else:
+            self._quarantine(side, "data file missing")
+        return None
+
+    # ---- API ----
     def add(self, file: Path, meta: dict) -> str:
         file = Path(file)
-        while True:
-            item_id = self._new_id()
-            side = self.pending / f"{item_id}.json"
-            if not side.exists() and not (self.sent / side.name).exists():
-                break
+        item_id = self._new_id()
         name = f"{item_id}_{file.name}"  # underscore distinguishes data from sidecar
-        dest = self.pending / name
-        shutil.move(str(file), str(dest))
-        tmp = self.pending / f"{item_id}.tmp"
-        tmp.write_text(json.dumps({"meta": meta, "original_name": file.name, "file": name}))
-        os.replace(tmp, side)  # sidecar appears atomically; flush only sees complete items
+        part = self.pending / f"{name}.part"
+        shutil.move(str(file), str(part))
+        os.replace(part, self.pending / name)
+        # sidecar last and atomic: flush only sees complete items; a crash before
+        # this leaves a data file that startup recovery adopts.
+        self._write_sidecar(self.pending / f"{item_id}.json",
+                            {"meta": meta, "original_name": file.name, "file": name})
         return item_id
-
-    @staticmethod
-    def _sidecars(folder: Path) -> list[Path]:
-        return sorted(p for p in folder.glob("*.json") if "_" not in p.stem)
 
     def flush(self, send: Callable[[Path, dict], bool]) -> int:
         count = 0
         for side in self._sidecars(self.pending):
+            info = self._check_sidecar(side)
+            if info is None:
+                continue
+            data = self.pending / info["file"]
             try:
-                info = json.loads(side.read_text())
-                data = self.pending / info["file"]
                 ok = bool(send(data, info["meta"]))
             except Exception:
+                log.exception("outbox: send raised for item %s", side.stem)
                 ok = False
             if not ok:
                 break
             shutil.move(str(data), str(self.sent / data.name))
-            shutil.move(str(side), str(self.sent / side.name))
+            os.replace(side, self.sent / side.name)
             count += 1
         return count
 
@@ -69,11 +146,10 @@ class Outbox:
                    for p in d.iterdir() if p.is_file())
 
     def prune(self) -> int:
-        """Delete oldest sent items until under max_bytes. Never touches pending."""
+        """Delete oldest sent files until under max_bytes. Never touches pending."""
         deleted = 0
         total = self._total()
-        files = sorted(p for p in self.sent.iterdir() if p.is_file())  # id prefix => oldest first
-        for p in files:
+        for p in sorted(q for q in self.sent.iterdir() if q.is_file()):
             if total <= self.max_bytes:
                 break
             size = p.stat().st_size
