@@ -4,7 +4,7 @@
   var PE = window.PE, S = PE.strings, L = PE.lang;
   var LAYERS = [["hotspots", "layer_hotspots"], ["cwsi", "layer_cwsi"], ["ndvi", "layer_ndvi"],
                 ["disease_score", "layer_disease_score"], ["pest_score", "layer_pest_score"],
-                ["canopy", "layer_canopy"]];
+                ["canopy", "layer_canopy"], ["water_need", "layer_water_need"]];
   var LOWER_IS_WORSE = { ndvi: true, canopy: true };
   var state = { layer: "cwsi", passes: [], pass: null, hot: [] };
 
@@ -54,6 +54,7 @@
       svg.innerHTML = frame() + outlines(); $("legend").textContent = ""; return;
     }
     getJSON("/api/layers/" + state.layer + q()).then(function (gj) {
+      if (gj.message) { svg.innerHTML = frame(); $("legend").textContent = gj.message; return; }
       var vals = gj.features.map(function (f) { return f.properties.value; });
       var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
       var inv = !!LOWER_IS_WORSE[state.layer];
@@ -61,7 +62,8 @@
         var p = f.properties;
         return '<path d="' + wedge(p) + '" fill="' + color(p.value, lo, hi, inv) + '"/>';
       }).join("") + outlines();
-      $("legend").textContent = vals.length ? lo.toFixed(2) + "  →  " + hi.toFixed(2) : "";
+      var unit = state.layer === "water_need" ? " mm" : "";
+      $("legend").textContent = vals.length ? lo.toFixed(2) + unit + "  →  " + hi.toFixed(2) + unit : "";
     }).catch(function () { $("legend").textContent = S.error; });
   }
 
@@ -88,6 +90,7 @@
   function loadWater() {
     getJSON("/api/water/today?lang=" + L).then(function (w) {
       if (!w.available) { $("water").textContent = w.reason; return; }
+      $("stage").textContent = S.stage + ": " + w.stage_label + (w.stage_estimated ? " *" : "");
       var s = '<div class="big">' + esc(fmt(S.water_give, { mm: w.mm })) + "</div>";
       if (w.pivot_percent) { s += "<div>" + esc(fmt(S.water_pivot, { pct: w.pivot_percent })) + "</div>"; }
       s += '<div class="muted">' + esc(S.stage + ": " + w.stage_label) + " · ET0 " + w.et0 + " · Kc " + w.kc + "</div>";

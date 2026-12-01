@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 import sqlite3
 from datetime import date, datetime, timedelta, UTC
 from pathlib import Path
@@ -18,6 +19,7 @@ from pivoteye.hub import db
 from pivoteye.hub.blight import blight_risk, day_weather_from_daily
 from pivoteye.hub.growth import growth_stage
 from pivoteye.hub.hotspots import find_hotspots
+from pivoteye.hub.stages import Stage
 from pivoteye.hub.i18n import STRINGS, norm_lang, t
 from pivoteye.hub.water import et0_fao56, irrigation_advice, kc_potato
 from pivoteye.hub.weather_daily import daily_weather
@@ -25,13 +27,22 @@ from pivoteye.hub.weather_daily import daily_weather
 HERE = Path(__file__).parent
 UTC_OFFSET_H = 2.0                      # Egypt, fixed offset like daily_weather's default
 CELL_METRICS = ("cwsi", "ndvi", "disease_score", "pest_score")
-LAYERS = CELL_METRICS + ("canopy",)
+LAYERS = CELL_METRICS + ("canopy", "water_need")
 # (metric, higher_is_worse)
 HOTSPOT_METRICS = (("cwsi", True), ("ndvi", False), ("disease_score", True),
                    ("pest_score", True))
 _IMAGE_EXTS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 _ARC_STEPS = 3
 _COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+
+def estimate_stage(days: int) -> Stage:
+    """Stage from days since planting alone (used when no recent canopy photos exist)."""
+    for limit, stage in ((20, Stage.PRE_EMERGENCE), (35, Stage.EMERGENCE),
+                         (60, Stage.CANOPY_DEVELOPMENT), (100, Stage.TUBER_BULKING)):
+        if days <= limit:
+            return stage
+    return Stage.SENESCENCE
 
 
 def _meta(raw) -> dict:
@@ -142,15 +153,29 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
 
     # ---- layers ---------------------------------------------------------------
     @app.get("/api/layers/{metric}")
-    def layer(metric: str, pass_id: int | None = None):
+    def layer(metric: str, pass_id: int | None = None, lang: str | None = None):
         if metric not in LAYERS:
             raise HTTPException(404, "unknown layer")
         con = connect()
         try:
             pid = pick_pass(con, pass_id)
             values: dict[tuple[int, int], float] = {}
+            message = None
             if pid is not None:
-                if metric == "canopy":
+                if metric == "water_need":
+                    w = compute_water(norm_lang(lang))
+                    if not w["available"]:
+                        message = w["reason"]
+                    else:
+                        cw = load_cells(con, pid, "cwsi")
+                        med = statistics.median(cw.values()) if cw else 0.0
+                        allc = con.execute("SELECT DISTINCT ring,sector FROM cells"
+                                           " WHERE pass_id=?", (pid,)).fetchall()
+                        for r in allc:
+                            c = (r["ring"], r["sector"])
+                            f = min(1.5, max(0.5, 1 + (cw[c] - med))) if c in cw else 1.0
+                            values[c] = round(w["mm"] * f, 1)
+                elif metric == "canopy":
                     acc: dict[tuple[int, int], list[float]] = {}
                     for _, ring, sector, m in pass_photos(con, pid):
                         v = _num(m.get("canopy_cover_pct"))
@@ -168,7 +193,7 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
                           "geometry": {"type": "Polygon", "coordinates": [_polygon(cfg, g)]},
                           "properties": {**g, "value": value}})
         return {"type": "FeatureCollection", "features": feats, "metric": metric,
-                "pass_id": pid, "pivot_length_m": cfg.pivot_length_m,
+                "pass_id": pid, "message": message, "pivot_length_m": cfg.pivot_length_m,
                 "tower_radii_m": cfg.tower_radii_m}
 
     # ---- hot spots ------------------------------------------------------------
@@ -272,9 +297,7 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
         trend = canopy - sum(prev) / len(prev) if cur and prev else 0.0
         return canopy, trend, flowers
 
-    @app.get("/api/water/today")
-    def water_today(lang: str | None = None):
-        lang = norm_lang(lang)
+    def compute_water(lang: str) -> dict:
         now = datetime.now(UTC)
         today = local_today()
         yesterday = today - timedelta(days=1)
@@ -291,19 +314,24 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
                                         dw.u2_ms, dw.rs_mj)
         if need is None or any(v is None for v in need):
             return {"available": False, "reason": t("water_no_weather", lang)}
-        if canopy is None:
-            return {"available": False, "reason": t("water_no_canopy", lang)}
         latest = {r["probe_id"]: r["vwc_pct"] for r in soil_rows}   # last one per probe wins
         soil = sum(latest.values()) / len(latest) if latest else None
         days = (today - cfg.planting_date).days
-        stage = growth_stage(days, canopy, trend, flowers)
+        estimated = canopy is None
+        stage = estimate_stage(days) if estimated else growth_stage(days, canopy, trend, flowers)
         et0 = et0_fao56(*need, cfg.elevation_m, cfg.center_lat, yesterday.timetuple().tm_yday)
         kc = kc_potato(stage)
         adv = irrigation_advice(et0, kc, soil, mm_at_100pct=cfg.mm_at_100pct)
+        reason = adv.reason + (" — " + t("stage_estimated", lang) if estimated else "")
         return {"available": True, "mm": adv.mm, "pivot_percent": adv.pivot_percent,
-                "reason": adv.reason, "et0": round(et0, 2), "kc": kc,
+                "reason": reason, "et0": round(et0, 2), "kc": kc,
                 "stage": stage.value, "stage_label": t("stage_" + stage.value, lang),
-                "soil_vwc_pct": soil, "day": yesterday.isoformat()}
+                "stage_estimated": estimated, "soil_vwc_pct": soil,
+                "day": yesterday.isoformat()}
+
+    @app.get("/api/water/today")
+    def water_today(lang: str | None = None):
+        return compute_water(norm_lang(lang))
 
     @app.get("/api/blight")
     def blight(lang: str | None = None):

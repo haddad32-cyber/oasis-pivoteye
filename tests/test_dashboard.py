@@ -223,3 +223,57 @@ def test_fake_season_shows_ring_and_patch(tmp_path):
     assert any(s["kind"] == "ring" and s["metric"] == "cwsi" for s in spots)
     assert any(s["metric"] == "disease_score" and s["kind"] == "patch" for s in spots)
     assert client.get("/api/water/today").json()["available"] is True
+
+
+def _add_weather(db):
+    con = hubdb.connect(db)
+    start = datetime.now(UTC) - timedelta(days=3)
+    for h in range(72):
+        con.execute("INSERT INTO weather VALUES(?,?,?,?,?,?)",
+                    (hubdb.iso(start + timedelta(hours=h)), 15 + (h % 24) / 2, 40 + (h % 24),
+                     2.0, 600.0, 0.0))
+    con.commit()
+    con.close()
+
+
+def test_water_need_layer_on_fake_season(tmp_path):
+    fs = _fake_season()
+    cfg = load_config(str(ROOT / "farm.example.yaml"))
+    db, data = tmp_path / "f.db", tmp_path / "data"
+    fs.build_season(cfg, db, data)
+    client = TestClient(create_app(cfg, db, data))
+    mm = client.get("/api/water/today").json()["mm"]
+    gj = client.get("/api/layers/water_need?lang=en").json()
+    assert gj["message"] is None and len(gj["features"]) > 1000
+    vals = {(f["properties"]["ring"], f["properties"]["sector"]): f["properties"]["value"]
+            for f in gj["features"]}
+    dry = [v for (r, _), v in vals.items() if r == 20]       # dry ring (cwsi 0.9)
+    normal = [v for (r, _), v in vals.items() if r == 10]
+    assert min(dry) == round(mm * 1.5, 1)                   # clipped at 1.5x
+    assert all(abs(v - mm) <= 0.05 * mm for v in normal)   # cwsi noise is +-0.03
+    assert all(v == round(v, 1) for v in vals.values())
+
+
+def test_water_need_empty_when_weather_missing(env):
+    client, _, _ = env
+    gj = client.get("/api/layers/water_need?lang=en").json()
+    assert gj["features"] == [] and "weather" in gj["message"]
+
+
+def test_water_today_without_canopy_photos_estimates_stage(env):
+    client, db, _ = env
+    _add_weather(db)
+    con = hubdb.connect(db)
+    con.execute("UPDATE photos SET kind='cheap'")      # no smart-unit canopy data
+    con.commit()
+    con.close()
+    j = client.get("/api/water/today?lang=en").json()
+    assert j["available"] is True and j["mm"] > 0
+    assert j["stage_estimated"] is True
+    assert "stage estimated from planting date" in j["reason"]
+    days = (datetime.now(UTC) + timedelta(hours=2)).date() - CFG.planting_date
+    from pivoteye.hub.dashboard import estimate_stage
+    assert j["stage"] == estimate_stage(days.days).value
+    assert [estimate_stage(d).value for d in (20, 21, 35, 36, 60, 61, 100, 101)] == [
+        "pre_emergence", "emergence", "emergence", "canopy_development",
+        "canopy_development", "tuber_bulking", "tuber_bulking", "senescence"]
