@@ -36,14 +36,20 @@ def polar_to_latlon(
     return math.degrees(p2), (math.degrees(l2) + 540.0) % 360.0 - 180.0
 
 
+def sectors_in_ring(ring: int) -> int:
+    """Number of sectors in a ring: max(1, round(2*pi*mid_radius/cell_m)).
+
+    The ring's mid radius is (ring + 0.5) * cell_m, so the cell size cancels.
+    """
+    return max(1, round(2 * math.pi * (ring + 0.5)))
+
+
 def cell_of(angle_deg: float, radius_m: float, cell_m: float) -> tuple[int, int]:
     """(ring, sector) of the grid cell containing a polar point.
 
-    Rings are cell_m wide; a ring's sector count is
-    max(1, round(2*pi*ring_mid_radius / cell_m)).
+    Rings are cell_m wide; a ring's sector count is sectors_in_ring(ring).
     """
     ring = int(radius_m // cell_m)
-    mid = (ring + 0.5) * cell_m
-    n = max(1, round(2 * math.pi * mid / cell_m))
+    n = sectors_in_ring(ring)
     sector = int((angle_deg % 360.0) / 360.0 * n) % n
     return ring, sector
