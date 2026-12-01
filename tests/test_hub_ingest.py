@@ -132,9 +132,10 @@ def test_new_pass_after_full_turn(env):
 def test_new_pass_after_long_gap(env):
     client, db, _ = env
     upload(client, ts=T0, angle=10.0, capture="a")
-    upload(client, ts=T0 + timedelta(hours=7), angle=12.0, capture="b")
+    upload(client, ts=T0 + timedelta(hours=14), angle=12.0, capture="b")   # night break
+    upload(client, ts=T0 + timedelta(hours=51), angle=14.0, capture="c")   # > 36 h gap
     ids = [r["pass_id"] for r in rows(db, "SELECT pass_id FROM photos ORDER BY ts")]
-    assert ids == [1, 2]
+    assert ids == [1, 1, 2]
 
 
 def test_reverse_direction_same_pass(env):
@@ -148,9 +149,9 @@ def test_reverse_direction_same_pass(env):
 def test_passes_survive_restart(env):
     client, db, data = env
     upload(client, ts=T0, angle=0.0, capture="a")
-    upload(client, ts=T0 + timedelta(hours=7), angle=5.0, capture="b")
+    upload(client, ts=T0 + timedelta(hours=37), angle=5.0, capture="b")
     client2 = TestClient(create_app(CFG, db, data))
-    upload(client2, ts=T0 + timedelta(hours=8), angle=10.0, capture="c")
+    upload(client2, ts=T0 + timedelta(hours=38), angle=10.0, capture="c")
     (row,) = rows(db, "SELECT pass_id FROM photos WHERE id='c-color'")
     assert row["pass_id"] == 2
 

@@ -35,11 +35,18 @@ def test_new_pass_after_full_turn_counter_clockwise():
 
 def test_new_pass_after_long_gap():
     s1 = assign_pass(None, 10.0, T0)
-    s2 = assign_pass(s1, 12.0, T0 + timedelta(hours=6, minutes=1))
+    s2 = assign_pass(s1, 12.0, T0 + timedelta(hours=36, minutes=1))
     assert s2.pass_id == 2
     assert s2.start_angle == 12.0
-    s3 = assign_pass(s1, 12.0, T0 + timedelta(hours=5))
+    s3 = assign_pass(s1, 12.0, T0 + timedelta(hours=35))
     assert s3.pass_id == 1
+
+
+def test_night_break_does_not_split_rotation():
+    # R13: the pivot stops being photographed overnight (14 h): same pass
+    states = _walk([0, 90, 180])
+    night = assign_pass(states[-1], 200.0, states[-1].last_ts + timedelta(hours=14))
+    assert night.pass_id == 1 and night.travelled_deg == 200.0
 
 
 def test_reverse_direction_same_pass():

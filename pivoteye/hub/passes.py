@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pivoteye.geo import angle_delta
 
 FULL_TURN_DEG = 360.0
-MAX_GAP = timedelta(hours=6)
+MAX_GAP = timedelta(hours=36)   # R13: night breaks must not split a rotation
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,7 @@ def assign_pass(prev: PassState | None, angle: float | None, ts: datetime) -> Pa
     """Advance the pass state with one end-tower photo.
 
     travelled_deg accumulates signed angle deltas, so reversing direction
-    reduces it (same pass); |travelled| >= 360 or a gap > 6 h starts a new pass.
+    reduces it (same pass); |travelled| >= 360 or a gap > 36 h starts a new pass.
     A photo without an angle keeps the pass but refreshes last_ts.
     """
     if prev is None:
