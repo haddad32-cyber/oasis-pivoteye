@@ -193,3 +193,74 @@ def test_soil(env):
     (s,) = rows(db, "SELECT * FROM soil")
     assert s["probe_id"] == "p1" and s["vwc_pct"] == 23.5
     assert client.post("/api/soil", json={"probe_id": "p2", "vwc_pct": 10}).status_code == 201
+
+
+def _raw(client, meta_text, name="x.jpg"):
+    return client.post("/api/upload", files={"file": (name, b"B")}, data={"meta": meta_text})
+
+
+def _meta(**kw):
+    m = {"unit_id": "smart-3", "kind": "smart", "ts": T0.isoformat(), "angle": 10.0,
+         "radius_m": 400.0, "capture_id": "c1", "image": "color"}
+    m.update(kw)
+    return json.dumps(m)
+
+
+def test_nan_angle_is_treated_as_null(env):
+    client, db, _ = env
+    upload(client, ts=T0, angle=10.0, capture="a")
+    r = _raw(client, _meta(angle=float("nan"), capture_id="n", ts=(T0 + timedelta(minutes=5)).isoformat()))
+    assert r.status_code == 201
+    (row,) = rows(db, "SELECT angle FROM photos WHERE id='n-color'")
+    assert row["angle"] is None
+    r = _raw(client, _meta(angle=float("inf"), capture_id="i", ts=(T0 + timedelta(minutes=6)).isoformat()))
+    assert r.status_code == 201
+    (p,) = rows(db, "SELECT travelled_deg FROM passes")
+    assert p["travelled_deg"] == 0.0
+
+
+def test_extreme_ts_is_422(env):
+    client, _, _ = env
+    assert _raw(client, _meta(ts="0001-01-01T00:00:00+14:00")).status_code == 422
+
+
+def test_bad_image_and_kind_rejected(env):
+    client, _, _ = env
+    assert _raw(client, _meta(image="gif")).status_code == 422
+    assert _raw(client, _meta(kind="drone")).status_code == 422
+
+
+def test_bad_extension_whitelisted(env):
+    client, db, _ = env
+    assert _raw(client, _meta(), name="evil.exe").status_code == 201
+    (row,) = rows(db, "SELECT path FROM photos")
+    assert str(row["path"]).endswith(".jpg")
+    assert _raw(client, _meta(capture_id="p"), name="a.png").status_code == 201
+    (row,) = rows(db, "SELECT path FROM photos WHERE id='p-color'")
+    assert str(row["path"]).endswith(".png")
+
+
+def test_path_traversal_capture_id_stays_in_data_dir(env):
+    client, db, data = env
+    assert _raw(client, _meta(capture_id="../x")).status_code == 201
+    (row,) = rows(db, "SELECT path FROM photos")
+    assert Path(row["path"]).resolve().is_relative_to(data.resolve())
+
+
+def test_long_photo_id_rejected(env):
+    client, _, _ = env
+    assert _raw(client, _meta(capture_id="a" * 200)).status_code == 422
+
+
+def test_end_tower_null_angle_over_http(env):
+    client, db, _ = env
+    assert upload(client, angle=None, capture="a").status_code == 201
+    assert upload(client, angle=30.0, ts=T0 + timedelta(minutes=5), capture="b").status_code == 201
+    ids = [r["pass_id"] for r in rows(db, "SELECT pass_id FROM photos ORDER BY ts")]
+    assert ids == [1, 1]
+
+
+@pytest.mark.parametrize("text", ["[]", "5", "null", '"s"'])
+def test_non_dict_meta_rejected(env, text):
+    client, _, _ = env
+    assert _raw(client, text).status_code == 422

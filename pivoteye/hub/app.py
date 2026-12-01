@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -19,6 +20,10 @@ from pivoteye.hub.passes import PassState, assign_pass
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
 _REQUIRED = ("unit_id", "kind", "ts", "capture_id", "image")
+_IMAGES = ("color", "nir", "thermal")
+_KINDS = ("smart", "cheap", "trap")
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png")
+_MAX_ID = 128
 
 
 def end_tower_id(cfg: FarmConfig) -> str | None:
@@ -28,9 +33,10 @@ def end_tower_id(cfg: FarmConfig) -> str | None:
 
 def _float(v) -> float | None:
     try:
-        return float(v) if v not in (None, "") else None
+        f = float(v) if v not in (None, "") else None
     except (TypeError, ValueError):
         return None
+    return f if f is not None and math.isfinite(f) else None
 
 
 def _resolve_pass(con: sqlite3.Connection, is_end_tower: bool, angle, ts: datetime) -> int:
@@ -62,27 +68,43 @@ def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path) -> FastAPI:
     db.init_db(db_path)
     data_dir.mkdir(parents=True, exist_ok=True)
     end_tower = end_tower_id(cfg)
-    lock = threading.Lock()  # serialises pass bookkeeping across worker threads
+    # Handlers are plain `def` (run in the threadpool); the lock serialises pass
+    # bookkeeping within this process and BEGIN IMMEDIATE does so across processes.
+    lock = threading.Lock()
     app = FastAPI(title="PivotEye hub")
 
     @app.post("/api/upload", status_code=201)
-    async def upload(file: UploadFile = File(...), meta: str = Form(...)):
+    def upload(file: UploadFile = File(...), meta: str = Form(...)):
         try:
             m = json.loads(meta)
+            if not isinstance(m, dict):
+                raise ValueError("meta must be an object")
             missing = [k for k in _REQUIRED if m.get(k) in (None, "")]
-            if not isinstance(m, dict) or missing:
+            if missing:
                 raise ValueError(f"missing {missing}")
+            if m["image"] not in _IMAGES:
+                raise ValueError(f"image must be one of {_IMAGES}")
+            if m["kind"] not in _KINDS:
+                raise ValueError(f"kind must be one of {_KINDS}")
             ts = db.parse_ts(str(m["ts"]))
-        except (ValueError, TypeError, AttributeError) as e:
+            ts.strftime("%Y-%m-%d")
+        except (ValueError, TypeError, AttributeError, OverflowError) as e:
             raise HTTPException(422, f"bad meta: {e}")
         photo_id = _SAFE.sub("_", f"{m['capture_id']}-{m['image']}")
-        content = await file.read()
-        ext = ".npy" if m["image"] == "thermal" else (Path(file.filename or "").suffix or ".jpg")
-        path = data_dir / "photos" / ts.strftime("%Y-%m-%d") / f"{photo_id}{_SAFE.sub('', ext)}"
+        if len(photo_id) > _MAX_ID:
+            raise HTTPException(422, "capture_id too long")
+        content = file.file.read()
+        if m["image"] == "thermal":
+            ext = ".npy"
+        else:
+            ext = Path(file.filename or "").suffix.lower()
+            ext = ext if ext in _IMAGE_EXTS else ".jpg"
+        path = data_dir / "photos" / ts.strftime("%Y-%m-%d") / f"{photo_id}{ext}"
         angle = _float(m.get("angle"))
         with lock:
             con = db.connect(db_path)
             try:
+                con.execute("BEGIN IMMEDIATE")
                 if con.execute("SELECT 1 FROM photos WHERE id=?", (photo_id,)).fetchone():
                     return {"id": photo_id, "duplicate": True}
                 path.parent.mkdir(parents=True, exist_ok=True)
