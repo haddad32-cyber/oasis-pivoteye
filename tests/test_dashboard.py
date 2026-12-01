@@ -386,3 +386,66 @@ def test_water_reason_and_run_hours_in_arabic(env):
     assert ar["run_hours"] == round(CFG.rotation_hours_at_100pct * 100 / ar["pivot_percent"], 1)
     en = client.get("/api/water/today?lang=en").json()
     assert en["reason"].startswith("crop use")
+
+
+def test_health_endpoint(env, monkeypatch):
+    client, db, _ = env
+    con = hubdb.connect(db)
+    now = datetime.now(UTC)
+    con.execute("INSERT INTO weather(ts,temp_c) VALUES(?,?)", (hubdb.iso(now), 20.0))
+    con.execute("UPDATE photos SET processed=1")
+    con.execute("UPDATE photos SET processed=0, image='color' WHERE id IN ('p-1','p-2')")
+    con.commit()
+    con.close()
+    h = client.get("/api/health?lang=en").json()
+    assert h["disk_free_bytes"] > 0 and 0 < h["disk_free_pct"] <= 100
+    assert h["backlog"] == 2
+    assert set(h["last_photo"]) == {"smart-1"}
+    assert hubdb.parse_ts(h["last_weather_ts"]) == hubdb.parse_ts(hubdb.iso(now))
+    assert h["disk_low"] is False and h["warning"] is None
+
+    import shutil
+    from collections import namedtuple
+    du = namedtuple("du", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: du(1000, 950, 50))
+    low = client.get("/api/health?lang=ar").json()
+    assert low["disk_low"] is True and low["disk_free_pct"] == 5.0
+    assert low["warning"] == i18n.t("health_disk_low", "ar", pct="5.0")
+
+
+def test_health_on_empty_db(tmp_path):
+    h = TestClient(create_app(CFG, tmp_path / "e.db", tmp_path / "d")).get("/api/health").json()
+    assert h["backlog"] == 0 and h["last_photo"] == {} and h["last_weather_ts"] is None
+
+
+def test_passes_flag_cells(env):
+    client, db, _ = env
+    con = hubdb.connect(db)
+    now = hubdb.iso(datetime.now(UTC))
+    con.execute("INSERT INTO passes VALUES(2,?,0,0,0,?)", (now, now))   # no cells yet
+    con.commit()
+    con.close()
+    ps = client.get("/api/passes").json()
+    assert [(p["pass_id"], p["has_cells"]) for p in ps] == [(1, True), (2, False)]
+
+
+def test_photo_thumbnail_and_gzip(env):
+    client, db, data = env
+    big = data / "photos" / "big.jpg"
+    import cv2
+    import numpy as np
+    cv2.imwrite(str(big), np.full((1200, 1600, 3), 120, np.uint8))
+    con = hubdb.connect(db)
+    con.execute("UPDATE photos SET path=? WHERE id='p-3'", (str(big),))
+    con.commit()
+    con.close()
+    r = client.get("/photos/p-3?thumb=1")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+    img = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+    assert max(img.shape[:2]) == 480 and img.shape[:2] == (360, 480)
+    full = client.get("/photos/p-3")
+    assert full.content == big.read_bytes()
+    spots = client.get("/api/hotspots").json()["hotspots"]
+    assert all(u.endswith("?thumb=1") for s in spots for u in s["thumbs"])
+    gz = client.get("/api/layers/disease_score", headers={"Accept-Encoding": "gzip"})
+    assert gz.headers.get("content-encoding") == "gzip"

@@ -80,8 +80,9 @@
               ' <span class="tag">(' + esc(h.trend_label) + ")</span><div>" + esc(h.directions) + "</div>";
       if (h.suspected) { s += '<div class="susp">' + esc(h.suspected_label) + "</div>"; }
       if (h.photos.length) {
-        s += '<div class="thumbs">' + h.photos.map(function (u) {
-          return '<a href="' + esc(u) + '"><img loading="lazy" src="' + esc(u) + '" alt=""></a>';
+        s += '<div class="thumbs">' + h.photos.map(function (u, i) {
+          var th = (h.thumbs && h.thumbs[i]) || u;
+          return '<a href="' + esc(u) + '"><img loading="lazy" src="' + esc(th) + '" alt=""></a>';
         }).join("") + "</div>";
       }
       return s + "</div>";
@@ -123,10 +124,24 @@
       svg += '<text x="0" y="' + (H + 12) + '" font-size="9" fill="#667">' + esc(t.days[0]) + "</text>";
       svg += '<text x="' + W + '" y="' + (H + 12) + '" font-size="9" text-anchor="end" fill="#667">' + esc(t.days[n - 1]) + "</text></svg>";
       var legend = ids.map(function (id, k) {
-        return '<span style="color:' + cols[k % cols.length] + '">■ ' + esc(id) + "</span>";
+        var nt = t.new_today ? t.new_today[id] : null;
+        return '<span style="color:' + cols[k % cols.length] + '">■ ' + esc(id) +
+               (nt !== null && nt !== undefined ? " (" + esc(S.new_today) + ": " + esc(nt) + ")" : "") + "</span>";
       }).join(" &nbsp; ");
       $("traps").innerHTML = svg + "<div>" + legend + " · max " + max + "</div>";
     }).catch(function () { $("traps").textContent = S.error; });
+  }
+
+  function loadHealth() {
+    getJSON("/api/health?lang=" + L).then(function (h) {
+      var parts = [fmt(S.health_disk, { pct: h.disk_free_pct }),
+                   fmt(S.health_backlog, { n: h.backlog }),
+                   fmt(S.health_units, { n: Object.keys(h.last_photo).length })];
+      if (h.last_weather_ts) { parts.push(fmt(S.health_weather, { ts: String(h.last_weather_ts).slice(0, 16).replace("T", " ") })); }
+      var el = $("health");
+      el.innerHTML = (h.warning ? '<div class="warn">' + esc(h.warning) + "</div>" : "") +
+                     '<div class="muted">' + esc(parts.join(" · ")) + "</div>";
+    }).catch(function () { $("health").textContent = S.error; });
   }
 
   // ---- controls ----------------------------------------------------------
@@ -145,7 +160,8 @@
   function refreshPass() { return loadHot().then(drawLayer); }
   function init() {
     buildButtons();
-    getJSON("/api/passes").then(function (ps) {
+    getJSON("/api/passes").then(function (all) {
+      var ps = all.filter(function (p) { return p.has_cells; });   // hide passes with no map yet
       state.passes = ps;
       var sl = $("pass");
       if (ps.length) {
@@ -156,8 +172,8 @@
         state.pass = ps[+sl.value].pass_id; $("passlabel").textContent = S.pass + " " + state.pass; refreshPass();
       });
     }).catch(function () {}).then(refreshPass);
-    loadWater(); loadBlight(); loadTraps();
+    loadWater(); loadBlight(); loadTraps(); loadHealth();
   }
   init();
-  setInterval(function () { loadWater(); loadBlight(); loadTraps(); }, 300000);
+  setInterval(function () { loadWater(); loadBlight(); loadTraps(); loadHealth(); }, 300000);
 })();

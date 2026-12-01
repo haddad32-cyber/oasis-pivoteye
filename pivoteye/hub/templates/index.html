@@ -31,6 +31,8 @@
   .thumbs img { width:72px; height:54px; object-fit:cover; border-radius:6px; border:1px solid var(--line); }
   .big { font-size:1.3rem; font-weight:700; }
   .muted { color:var(--muted); }
+  #health { padding:6px 14px; font-size:.85rem; max-width:1100px; margin:0 auto; }
+  #health .warn { color:#fff; background:var(--bad); padding:6px 10px; border-radius:8px; font-weight:700; }
 </style>
 </head>
 <body>
@@ -39,6 +41,7 @@
   <span id="stage"></span>
   <a href="?lang={{ other_lang }}">{{ t('lang_switch') }}</a>
 </header>
+<div id="health" aria-label="{{ t('health') }}"></div>
 <main>
   <section id="mapcard">
     <div id="layers"></div>

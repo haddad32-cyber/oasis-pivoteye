@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import statistics
 import time
 import sqlite3
 from datetime import date, datetime, timedelta, UTC
 from pathlib import Path
 
+import cv2
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
@@ -37,6 +40,8 @@ MIN_DETECTION_SCORE = 0.5   # weaker detections are ignored for hot spots (map s
 _IMAGE_EXTS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 _ARC_STEPS = 3
 CANOPY_TTL_S = 60.0
+DISK_LOW_PCT = 10.0
+THUMB_PX = 480
 _COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
 
@@ -81,6 +86,19 @@ def _polygon(cfg: FarmConfig, g: dict) -> list[list[float]]:
     return [[lon, lat] for lat, lon in pts]               # GeoJSON order
 
 
+def _thumbnail(path: Path) -> bytes | None:
+    """JPEG no larger than THUMB_PX on its long side, or None if unreadable."""
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    scale = THUMB_PX / max(h, w)
+    if scale < 1:
+        img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return buf.tobytes() if ok else None
+
+
 def _compass(angle: float, lang: str) -> str:
     return t("dir_" + _COMPASS[round(angle / 45.0) % 8], lang)
 
@@ -119,6 +137,7 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
     env = Environment(loader=FileSystemLoader(HERE / "templates"),
                       autoescape=select_autoescape(["html"]))
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
 
     def connect() -> sqlite3.Connection:
         return db.connect(db_path)
@@ -260,13 +279,14 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
                 "suspected_label": t("suspected", lang) if suspected else None,
                 "labels": labels,
                 "photos": [f"/photos/{p}" for p, _ in ranked[:3]],
+                "thumbs": [f"/photos/{p}?thumb=1" for p, _ in ranked[:3]],
                 "cells": [_cell_geometry(cfg, r, s) for r, s in h.cells],
             })
         return {"pass_id": pid, "hotspots": out}
 
     # ---- photos ---------------------------------------------------------------
     @app.get("/photos/{photo_id}")
-    def photo(photo_id: str):
+    def photo(photo_id: str, thumb: int = 0):
         con = connect()
         try:
             row = con.execute("SELECT path FROM photos WHERE id=?", (photo_id,)).fetchone()
@@ -285,6 +305,11 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
         media = _IMAGE_EXTS.get(p.suffix.lower())
         if media is None or not p.is_file():
             raise HTTPException(404, "no such photo")
+        if thumb:
+            small = _thumbnail(p)
+            if small is not None:
+                return Response(small, media_type="image/jpeg",
+                                headers={"Cache-Control": "max-age=86400"})
         return FileResponse(p, media_type=media)
 
     # ---- water, blight, passes, traps ----------------------------------------
@@ -379,12 +404,33 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
     def passes():
         con = connect()
         try:
-            rows = con.execute("SELECT pass_id,start_ts,last_ts FROM passes"
-                               " ORDER BY pass_id").fetchall()
+            rows = con.execute(
+                "SELECT pass_id,start_ts,last_ts,"
+                " EXISTS(SELECT 1 FROM cells c WHERE c.pass_id=p.pass_id) AS has_cells"
+                " FROM passes p ORDER BY pass_id").fetchall()
         finally:
             con.close()
-        return [{"pass_id": r["pass_id"], "start_ts": r["start_ts"], "last_ts": r["last_ts"]}
-                for r in rows]
+        return [{"pass_id": r["pass_id"], "start_ts": r["start_ts"], "last_ts": r["last_ts"],
+                 "has_cells": bool(r["has_cells"])} for r in rows]
+
+    @app.get("/api/health")
+    def health(lang: str | None = None):
+        lang = norm_lang(lang)
+        du = shutil.disk_usage(data_dir)
+        pct = round(100.0 * du.free / du.total, 1) if du.total else 0.0
+        con = connect()
+        try:
+            last = {r["unit_id"]: r["ts"] for r in con.execute(
+                "SELECT unit_id, MAX(ts) AS ts FROM photos GROUP BY unit_id")}
+            backlog = con.execute(
+                f"SELECT COUNT(*) FROM photos WHERE {db.UNPROCESSED_WHERE}").fetchone()[0]
+            w = con.execute("SELECT MAX(ts) FROM weather").fetchone()[0]
+        finally:
+            con.close()
+        low = pct < DISK_LOW_PCT
+        return {"disk_free_bytes": du.free, "disk_free_pct": pct, "disk_low": low,
+                "warning": t("health_disk_low", lang, pct=f"{pct}") if low else None,
+                "last_photo": last, "backlog": backlog, "last_weather_ts": w}
 
     @app.get("/api/traps")
     def traps():
