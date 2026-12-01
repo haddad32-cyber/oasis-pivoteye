@@ -9,7 +9,7 @@ import re
 import sqlite3
 import threading
 from contextlib import asynccontextmanager
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -17,6 +17,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from pivoteye.config import FarmConfig, end_tower_id, load_config
+from pivoteye.geo import angle_delta
 from pivoteye.hub import db
 from pivoteye.hub.dashboard import register_dashboard
 from pivoteye.hub.passes import PassState, assign_pass
@@ -28,6 +29,7 @@ _KINDS = ("smart", "cheap", "trap")
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png")
 _MAX_ID = 128
 WORKER_INTERVAL_S = 60.0
+INTERP_WINDOW = timedelta(minutes=10)
 log = logging.getLogger(__name__)
 
 
@@ -67,6 +69,35 @@ def _worker_loop(cfg: FarmConfig, db_path: Path, data_dir: Path, stop: threading
         except Exception:
             log.exception("background worker pass failed")
         stop.wait(interval)
+
+
+def _end_tower_angle_at(con: sqlite3.Connection, end_tower: str, ts: datetime) -> float | None:
+    """End-tower angle at ts, interpolated (shortest arc) between the nearest end-tower
+    photos before and after ts, both within INTERP_WINDOW; None if either is missing."""
+    t, lo, hi = db.iso(ts), db.iso(ts - INTERP_WINDOW), db.iso(ts + INTERP_WINDOW)
+    q = ("SELECT ts, angle FROM photos WHERE unit_id=? AND angle IS NOT NULL"
+         " AND ts BETWEEN ? AND ? ORDER BY ts {} LIMIT 1")
+    before = con.execute(q.format("DESC"), (end_tower, lo, t)).fetchone()
+    after = con.execute(q.format("ASC"), (end_tower, t, hi)).fetchone()
+    if before is None or after is None:
+        return None
+    t0, t1 = db.parse_ts(before["ts"]), db.parse_ts(after["ts"])
+    if t1 <= t0:
+        return before["angle"]
+    f = (ts - t0) / (t1 - t0)
+    return (before["angle"] + f * angle_delta(before["angle"], after["angle"])) % 360.0
+
+
+def _backfill_angles(con: sqlite3.Connection, end_tower: str, ts: datetime) -> None:
+    """A new end-tower photo may close the bracket for photos that arrived earlier."""
+    rows = con.execute(
+        "SELECT id, ts FROM photos WHERE ts BETWEEN ? AND ? AND angle IS NULL"
+        " AND unit_id<>? AND kind<>'trap'",
+        (db.iso(ts - INTERP_WINDOW), db.iso(ts), end_tower)).fetchall()
+    for r in rows:
+        a = _end_tower_angle_at(con, end_tower, db.parse_ts(r["ts"]))
+        if a is not None:
+            con.execute("UPDATE photos SET angle=? WHERE id=?", (a, r["id"]))
 
 
 def _float(v) -> float | None:
@@ -165,12 +196,21 @@ def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path,
                     return {"id": photo_id, "duplicate": True}
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(content)
-                pass_id = _resolve_pass(con, m["unit_id"] == end_tower, angle, ts)
+                is_end = end_tower is not None and m["unit_id"] == end_tower
+                if end_tower is not None and not is_end and m["kind"] != "trap":
+                    # units without GPS: trust the end tower's track over the node's
+                    # (possibly stale) angle; keep the node's if no bracket exists yet
+                    interp = _end_tower_angle_at(con, end_tower, ts)
+                    if interp is not None:
+                        angle = interp
+                pass_id = _resolve_pass(con, is_end, angle, ts)
                 con.execute(
-                    "INSERT INTO photos(id,unit_id,kind,ts,angle,radius_m,pass_id,path,meta_json)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO photos(id,unit_id,kind,ts,angle,radius_m,pass_id,path,"
+                    "meta_json,image,processed) VALUES(?,?,?,?,?,?,?,?,?,?,0)",
                     (photo_id, str(m["unit_id"]), str(m["kind"]), db.iso(ts), angle,
-                     _float(m.get("radius_m")), pass_id, str(path), json.dumps(m)))
+                     _float(m.get("radius_m")), pass_id, str(path), json.dumps(m), m["image"]))
+                if is_end and angle is not None:
+                    _backfill_angles(con, end_tower, ts)
                 con.commit()
             finally:
                 con.close()

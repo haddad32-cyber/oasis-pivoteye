@@ -10,7 +10,8 @@ from pivoteye.hub.passes import PassState
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS photos(
   id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, kind TEXT NOT NULL, ts TEXT NOT NULL,
-  angle REAL, radius_m REAL, pass_id INTEGER, path TEXT NOT NULL, meta_json TEXT NOT NULL);
+  angle REAL, radius_m REAL, pass_id INTEGER, path TEXT NOT NULL, meta_json TEXT NOT NULL,
+  image TEXT, processed INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS photos_unit_ts ON photos(unit_id, ts);
 CREATE TABLE IF NOT EXISTS passes(
   pass_id INTEGER PRIMARY KEY, start_ts TEXT NOT NULL, start_angle REAL,
@@ -22,6 +23,26 @@ CREATE TABLE IF NOT EXISTS cells(
 CREATE TABLE IF NOT EXISTS soil(ts TEXT NOT NULL, probe_id TEXT NOT NULL, vwc_pct REAL);
 CREATE TABLE IF NOT EXISTS trap_counts(ts TEXT, unit_id TEXT, count INTEGER);
 """
+
+
+# Photos the worker still has to look at: colour photos (and trap photos without an
+# image tag). `image` may be NULL on rows written without it, so fall back to meta.
+_IMAGE = "COALESCE(image, json_extract(meta_json,'$.image'))"
+UNPROCESSED_WHERE = (f"processed=0 AND ({_IMAGE}='color' OR (kind='trap' AND {_IMAGE} IS NULL))")
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """Add the image/processed columns to an older photos table and backfill them."""
+    cols = {r[1] for r in con.execute("PRAGMA table_info(photos)")}
+    if "image" not in cols:
+        con.execute("ALTER TABLE photos ADD COLUMN image TEXT")
+        con.execute("UPDATE photos SET image=json_extract(meta_json,'$.image')")
+    if "processed" not in cols:
+        con.execute("ALTER TABLE photos ADD COLUMN processed INTEGER DEFAULT 0")
+        con.execute("UPDATE photos SET processed=CASE WHEN"
+                    " json_extract(meta_json,'$.processed') THEN 1 ELSE 0 END")
+    con.execute("CREATE INDEX IF NOT EXISTS photos_processed ON photos(processed, image)")
+    con.execute("CREATE INDEX IF NOT EXISTS photos_ts ON photos(ts)")
 
 
 def iso(ts: datetime) -> str:
@@ -48,6 +69,7 @@ def init_db(db_path: Path) -> None:
     try:
         con.execute("PRAGMA journal_mode=WAL")
         con.executescript(SCHEMA)
+        _migrate(con)
         con.commit()
     finally:
         con.close()

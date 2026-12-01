@@ -11,10 +11,12 @@ import cv2
 from pivoteye.config import FarmConfig
 from pivoteye.hub.disease import (DISEASE_LABELS, FLOWER_LABEL, PEST_PREFIX, Detector,
                                   save_crop)
+from pivoteye.hub import db as hubdb
 from pivoteye.hub.grid import aggregate_pass
 from pivoteye.hub.traps import count_insects
 
 log = logging.getLogger(__name__)
+BATCH = 200   # photos per worker cycle; the map refreshes after every batch
 
 
 def _meta(raw) -> dict:
@@ -34,22 +36,34 @@ def _load(row, data_dir: Path):
 
 def _write_meta(con: sqlite3.Connection, metas: dict[str, dict], ids) -> None:
     for pid in ids:
-        con.execute("UPDATE photos SET meta_json=? WHERE id=?", (json.dumps(metas[pid]), pid))
+        m = metas[pid]
+        con.execute("UPDATE photos SET meta_json=?, processed=? WHERE id=?",
+                    (json.dumps(m), 1 if m.get("processed") else 0, pid))
     con.commit()
 
 
 def process_new(con: sqlite3.Connection, detector: Detector, cfg: FarmConfig,
                 data_dir) -> int:
-    """Process unprocessed color photos and trap photos; returns photos processed."""
+    """Process up to BATCH unprocessed color photos and trap photos (oldest first);
+    returns photos processed. Sibling rows of the same capture (nir, thermal) share
+    unit_id and ts, so they are fetched through the (unit_id, ts) index."""
     data_dir = Path(data_dir)
     touched: set[int] = set()
-    rows = con.execute("SELECT * FROM photos ORDER BY ts, id").fetchall()
+    rows = con.execute(f"SELECT * FROM photos WHERE {hubdb.UNPROCESSED_WHERE}"
+                       " ORDER BY ts, id LIMIT ?", (BATCH,)).fetchall()
     metas = {r["id"]: _meta(r["meta_json"]) for r in rows}
     by_capture: dict[str, list[str]] = {}
     for r in rows:
         cap = metas[r["id"]].get("capture_id")
-        if cap:
-            by_capture.setdefault(str(cap), []).append(r["id"])
+        if not cap or r["kind"] == "trap":
+            continue
+        for sib in con.execute("SELECT id, meta_json FROM photos WHERE unit_id=? AND ts=?",
+                               (r["unit_id"], r["ts"])).fetchall():
+            m = metas.setdefault(sib["id"], _meta(sib["meta_json"]))
+            if str(m.get("capture_id")) == str(cap):
+                by_capture.setdefault(str(cap), [])
+                if sib["id"] not in by_capture[str(cap)]:
+                    by_capture[str(cap)].append(sib["id"])
 
     try:
         done = _process_rows(con, detector, cfg, data_dir, rows, metas, by_capture, touched)
@@ -66,7 +80,9 @@ def _process_rows(con, detector, cfg, data_dir, rows, metas, by_capture, touched
     done = 0
     for r in rows:
         meta = metas[r["id"]]
-        if meta.get("processed"):
+        if meta.get("processed"):          # e.g. written by an older hub: sync the column
+            con.execute("UPDATE photos SET processed=1 WHERE id=?", (r["id"],))
+            con.commit()
             continue
         is_trap = r["kind"] == "trap"
         if is_trap:

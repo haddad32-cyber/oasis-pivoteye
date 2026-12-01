@@ -43,7 +43,7 @@ def test_process_new_forces_suspected_from_config(tmp_path):
     m = json.loads(con.execute("SELECT meta_json FROM photos WHERE id='p0'").fetchone()[0])
     assert m["detections"][0]["suspected"] is True
     trained = replace(cfg, disease_model_is_field_trained=True)
-    con.execute("UPDATE photos SET meta_json=json_remove(meta_json,'$.processed')")
+    con.execute("UPDATE photos SET processed=0, meta_json=json_remove(meta_json,'$.processed')")
     con.commit()
     process_new(con, det, trained, tmp_path / "data")
     m = json.loads(con.execute("SELECT meta_json FROM photos WHERE id='p0'").fetchone()[0])

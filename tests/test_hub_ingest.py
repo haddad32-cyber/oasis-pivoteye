@@ -265,3 +265,71 @@ def test_end_tower_null_angle_over_http(env):
 def test_non_dict_meta_rejected(env, text):
     client, _, _ = env
     assert _raw(client, text).status_code == 422
+
+
+# ---- I6: angles for units without GPS, interpolated from the end tower ----------
+
+def _angle(db, pid):
+    (row,) = rows(db, "SELECT angle FROM photos WHERE id=?", pid)
+    return row["angle"]
+
+
+def _cheap(client, ts, capture, angle=None):
+    return upload(client, unit="cheap-01", kind="cheap", angle=angle, radius=12.0,
+                  ts=ts, capture=capture)
+
+
+def test_ingest_stores_image_and_processed_columns(env):
+    client, db, _ = env
+    upload(client, image="nir")
+    (row,) = rows(db, "SELECT image, processed FROM photos")
+    assert row["image"] == "nir" and row["processed"] == 0
+
+
+def test_cheap_angle_interpolated_between_end_tower_photos(env):
+    client, db, _ = env
+    upload(client, ts=T0, angle=10.0, capture="e1")
+    upload(client, ts=T0 + timedelta(minutes=4), angle=20.0, capture="e2")
+    _cheap(client, T0 + timedelta(minutes=1), "a")                  # no node angle
+    _cheap(client, T0 + timedelta(minutes=2), "b", angle=99.0)       # stale node angle
+    assert _angle(db, "a-color") == pytest.approx(12.5)
+    assert _angle(db, "b-color") == pytest.approx(15.0)
+
+
+def test_interpolation_takes_shortest_arc(env):
+    client, db, _ = env
+    upload(client, ts=T0, angle=350.0, capture="e1")
+    upload(client, ts=T0 + timedelta(minutes=4), angle=10.0, capture="e2")
+    _cheap(client, T0 + timedelta(minutes=1), "a")
+    assert _angle(db, "a-color") == pytest.approx(355.0)
+
+
+def test_no_interpolation_when_end_tower_photos_too_far(env):
+    client, db, _ = env
+    upload(client, ts=T0, angle=10.0, capture="e1")
+    upload(client, ts=T0 + timedelta(minutes=30), angle=20.0, capture="e2")
+    _cheap(client, T0 + timedelta(minutes=15), "a")
+    _cheap(client, T0 + timedelta(minutes=16), "b", angle=33.0)
+    assert _angle(db, "a-color") is None
+    assert _angle(db, "b-color") == 33.0                              # node's angle kept
+
+
+def test_late_end_tower_photo_backfills_angle(env):
+    client, db, _ = env
+    upload(client, ts=T0, angle=10.0, capture="e1")
+    _cheap(client, T0 + timedelta(minutes=1), "a")                   # arrives before e2
+    _cheap(client, T0 - timedelta(minutes=11), "old")                # outside the window
+    assert _angle(db, "a-color") is None
+    upload(client, ts=T0 + timedelta(minutes=4), angle=20.0, capture="e2")
+    assert _angle(db, "a-color") == pytest.approx(12.5)
+    assert _angle(db, "old-color") is None
+
+
+def test_end_tower_and_trap_angles_untouched(env):
+    client, db, _ = env
+    upload(client, ts=T0, angle=10.0, capture="e1")
+    upload(client, ts=T0 + timedelta(minutes=4), angle=20.0, capture="e2")
+    upload(client, unit="trap-1", kind="trap", angle=None, radius=0.0,
+           ts=T0 + timedelta(minutes=1), capture="t")
+    assert _angle(db, "t-color") is None
+    assert _angle(db, "e2-color") == 20.0
