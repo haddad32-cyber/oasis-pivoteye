@@ -69,10 +69,12 @@ class OnnxDetector:
     INPUT = 640
 
     def __init__(self, model_path, labels: list[str], suspected: bool,
-                 conf: float = 0.25, iou: float = 0.45):
-        import onnxruntime as ort  # lazy: optional "ai" extra
-        self.session = ort.InferenceSession(str(model_path),
-                                            providers=["CPUExecutionProvider"])
+                 conf: float = 0.25, iou: float = 0.45, session=None):
+        if session is None:
+            import onnxruntime as ort  # lazy: optional "ai" extra
+            session = ort.InferenceSession(str(model_path),
+                                           providers=["CPUExecutionProvider"])
+        self.session = session
         self.input_name = self.session.get_inputs()[0].name
         self.labels = list(labels)
         self.suspected = suspected
@@ -103,13 +105,17 @@ class OnnxDetector:
                 labs.append(lab)
         if not boxes:
             return []
-        keep = cv2.dnn.NMSBoxes(boxes, scores, self.conf, self.iou)
         out = []
-        for i in np.asarray(keep).flatten():
-            x, y, w, h = boxes[int(i)]
-            box = (max(0, int(x)), max(0, int(y)),
-                   min(width, int(round(x + w))), min(height, int(round(y + h))))
-            out.append(Detection(labs[int(i)], scores[int(i)], box, self.suspected))
+        for lab in dict.fromkeys(labs):  # NMS per label so classes never suppress each other
+            idx = [i for i, la in enumerate(labs) if la == lab]
+            keep = cv2.dnn.NMSBoxes([boxes[i] for i in idx], [scores[i] for i in idx],
+                                    self.conf, self.iou)
+            for k in np.asarray(keep).flatten():
+                i = idx[int(k)]
+                x, y, w, h = boxes[i]
+                box = (max(0, int(x)), max(0, int(y)),
+                       min(width, int(round(x + w))), min(height, int(round(y + h))))
+                out.append(Detection(lab, scores[i], box, self.suspected))
         return out
 
 

@@ -42,7 +42,6 @@ def process_new(con: sqlite3.Connection, detector: Detector, cfg: FarmConfig,
                 data_dir) -> int:
     """Process unprocessed color photos and trap photos; returns photos processed."""
     data_dir = Path(data_dir)
-    done = 0
     touched: set[int] = set()
     rows = con.execute("SELECT * FROM photos ORDER BY ts, id").fetchall()
     metas = {r["id"]: _meta(r["meta_json"]) for r in rows}
@@ -52,6 +51,19 @@ def process_new(con: sqlite3.Connection, detector: Detector, cfg: FarmConfig,
         if cap:
             by_capture.setdefault(str(cap), []).append(r["id"])
 
+    try:
+        done = _process_rows(con, detector, cfg, data_dir, rows, metas, by_capture, touched)
+    finally:
+        for pass_id in sorted(touched):
+            try:
+                aggregate_pass(con, pass_id, cfg.cell_m)
+            except Exception:
+                log.exception("aggregate_pass failed for pass %s", pass_id)
+    return done
+
+
+def _process_rows(con, detector, cfg, data_dir, rows, metas, by_capture, touched) -> int:
+    done = 0
     for r in rows:
         meta = metas[r["id"]]
         if meta.get("processed"):
@@ -82,10 +94,21 @@ def process_new(con: sqlite3.Connection, detector: Detector, cfg: FarmConfig,
             done += 1
             continue
 
+        try:
+            found = detector.detect(img)
+        except Exception as exc:  # one bad photo must not abort the batch
+            log.exception("photo %s: detector failed", r["id"])
+            meta["processed"] = True
+            meta["error"] = f"detector failed: {exc}"
+            _write_meta(con, metas, [r["id"]])
+            done += 1
+            continue
+
+        suspected = not cfg.disease_model_is_field_trained
         disease = pest = 0.0
         flowers = 0
         dets = []
-        for d in detector.detect(img):
+        for d in found:
             if d.label in DISEASE_LABELS:
                 disease = max(disease, float(d.score))
             elif d.label.startswith(PEST_PREFIX):
@@ -98,8 +121,8 @@ def process_new(con: sqlite3.Connection, detector: Detector, cfg: FarmConfig,
             crop = data_dir / "crops" / r["id"] / f"{len(dets)}_{d.label}.jpg"
             ok = save_crop(img, d, crop)
             dets.append({"label": d.label, "score": float(d.score),
-                         "box": [int(v) for v in d.box], "suspected": d.suspected,
-                         "crop": str(crop) if ok else None})
+                         "box": [int(v) for v in d.box], "suspected": suspected,
+                         "crop": crop.relative_to(data_dir).as_posix() if ok else None})
         cap = meta.get("capture_id")
         ids = by_capture.get(str(cap), [r["id"]]) if cap else [r["id"]]
         for pid in ids:
@@ -111,6 +134,4 @@ def process_new(con: sqlite3.Connection, detector: Detector, cfg: FarmConfig,
         if r["pass_id"] is not None:
             touched.add(r["pass_id"])
 
-    for pass_id in sorted(touched):
-        aggregate_pass(con, pass_id, cfg.cell_m)
     return done
