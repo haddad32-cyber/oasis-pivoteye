@@ -385,6 +385,9 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
 
     @app.get("/api/traps")
     def traps():
+        """Per trap per local day the MAX count (each photo sees the whole card, so
+        counts accumulate until the card is replaced). new_today = today's max minus
+        yesterday's, or today's max if the count dropped (card replaced)."""
         today = local_today()
         days = [today - timedelta(days=i) for i in range(13, -1, -1)]
         units = {u.unit_id: [0] * 14 for u in cfg.units if u.kind == "trap"}
@@ -399,5 +402,10 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
         for r in rows:
             d = (db.parse_ts(r["ts"]) + timedelta(hours=UTC_OFFSET_H)).date()
             if r["unit_id"] in units and d in index and r["count"] is not None:
-                units[r["unit_id"]][index[d]] += r["count"]
-        return {"days": [d.isoformat() for d in days], "units": units}
+                series = units[r["unit_id"]]
+                series[index[d]] = max(series[index[d]], r["count"])
+        new_today = {}
+        for unit, series in units.items():
+            cur, prev = series[-1], series[-2]
+            new_today[unit] = cur - prev if cur >= prev else cur
+        return {"days": [d.isoformat() for d in days], "units": units, "new_today": new_today}

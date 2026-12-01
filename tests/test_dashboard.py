@@ -355,3 +355,23 @@ def test_weak_detections_do_not_make_hotspots(tmp_path):
     assert {(c["ring"], c["sector"]) for c in spots[0]["cells"]} == {(6, s) for s in range(4)}
     layer = client.get("/api/layers/pest_score").json()["features"]
     assert any(f["properties"]["value"] == 0.45 for f in layer)   # map keeps raw values
+
+
+def test_traps_daily_max_and_new_today(tmp_path):
+    cfg = FarmConfig(**{**CFG.__dict__, "units": CFG.units + [UnitConfig("trap-2", "trap", 0.0)]})
+    db = tmp_path / "t.db"
+    client = TestClient(create_app(cfg, db, tmp_path / "d"))
+    local_noon = datetime.combine((datetime.now(UTC) + timedelta(hours=2)).date(),
+                                  datetime.min.time(), UTC) + timedelta(hours=10)  # 12:00 local
+    rows = [(0, "trap-1", 5), (0, "trap-1", 9), (1, "trap-1", 4), (1, "trap-1", 2),
+            (1, "trap-2", 10), (0, "trap-2", 3)]
+    con = hubdb.connect(db)
+    for days_ago, unit, n in rows:
+        ts = local_noon - timedelta(days=days_ago, hours=days_ago and 0 or 0) \
+            - timedelta(minutes=n)        # distinct times on the same local day
+        con.execute("INSERT INTO trap_counts VALUES(?,?,?)", (hubdb.iso(ts), unit, n))
+    con.commit()
+    con.close()
+    t = client.get("/api/traps").json()
+    assert t["units"]["trap-1"][-1] == 9 and t["units"]["trap-1"][-2] == 4   # max, not sum
+    assert t["new_today"] == {"trap-1": 5, "trap-2": 3}     # trap-2 card was replaced
