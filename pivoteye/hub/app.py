@@ -16,7 +16,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
-from pivoteye.config import FarmConfig, load_config
+from pivoteye.config import FarmConfig, end_tower_id, load_config
 from pivoteye.hub import db
 from pivoteye.hub.dashboard import register_dashboard
 from pivoteye.hub.passes import PassState, assign_pass
@@ -67,11 +67,6 @@ def _worker_loop(cfg: FarmConfig, db_path: Path, data_dir: Path, stop: threading
         except Exception:
             log.exception("background worker pass failed")
         stop.wait(interval)
-
-
-def end_tower_id(cfg: FarmConfig) -> str | None:
-    smart = [u for u in cfg.units if u.kind == "smart"]
-    return max(smart, key=lambda u: u.radius_m).unit_id if smart else None
 
 
 def _float(v) -> float | None:

@@ -6,7 +6,9 @@ pivot_length_m: 450
 tower_radii_m: [55, 110, 165, 220, 275, 330, 385, 440]
 cell_m: 10
 hub_url: http://hub.local:8000
-mm_at_100pct: 4.0
+mm_at_100pct: 4.0               # mm applied by one full pass at 100% speed
+rotation_hours_at_100pct: 20    # hours for one full pass at 100% speed
+trap_interval_h: 6              # trap cameras: one photo every N daylight hours
 planting_date: 2026-10-15
 disease:
   model_is_field_trained: false   # flip only when late blight precision >= 0.8

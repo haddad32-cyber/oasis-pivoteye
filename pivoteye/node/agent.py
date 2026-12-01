@@ -14,7 +14,7 @@ import cv2
 import httpx
 import numpy as np
 
-from pivoteye.config import FarmConfig, UnitConfig, load_config
+from pivoteye.config import FarmConfig, UnitConfig, end_tower_id, load_config
 from pivoteye.node.indices import cwsi as compute_cwsi, ndvi, plant_mask
 from pivoteye.node.outbox import Outbox
 from pivoteye.node.trigger import is_daylight, should_capture
@@ -22,6 +22,7 @@ from pivoteye.node.trigger import is_daylight, should_capture
 log = logging.getLogger(__name__)
 
 NO_GPS_INTERVAL = timedelta(minutes=5)
+MIN_COVER_FOR_CWSI = 30.0   # % plant pixels; below this soil dominates the thermal frame
 
 
 class Camera(Protocol):
@@ -72,48 +73,80 @@ def _wants_capture(state: dict, angle: float | None, radius_m: float, now: datet
     return should_capture(state.get("last_angle"), angle, radius_m)
 
 
+def _trap_due(state: dict, now: datetime, interval_h: float) -> bool:
+    """Traps are stationary: one photo every interval_h hours, angle ignored."""
+    last = state.get("last_capture_ts")
+    return last is None or now - last >= timedelta(hours=interval_h)
+
+
+def _try(what: str, fn):
+    """Run fn(); on failure log it and return None (that image is skipped)."""
+    try:
+        return fn()
+    except Exception:
+        log.exception("%s failed; skipping it for this capture", what)
+        return None
+
+
 def run_once(unit: UnitConfig, state: dict, devices: dict, outbox: Outbox,
              now: datetime, cfg: FarmConfig) -> bool:
     """One loop iteration. Returns True if a capture was queued."""
     if not is_daylight(now, cfg.center_lat, cfg.center_lon):
         return False
-    angle = devices["angle"].angle()
-    if not _wants_capture(state, angle, unit.radius_m, now):
-        return False
+    if unit.kind == "trap":
+        angle = None
+        if not _trap_due(state, now, cfg.trap_interval_h):
+            return False
+    else:
+        angle = devices["angle"].angle()
+        if not _wants_capture(state, angle, unit.radius_m, now):
+            return False
 
     ts = now.astimezone(UTC)
-    capture_id = f"{unit.unit_id}-{ts:%Y%m%dT%H%M%S}"
+    capture_id = f"{unit.unit_id}-{ts:%Y%m%dT%H%M%S}{ts.microsecond // 1000:03d}"
     meta: dict = {"unit_id": unit.unit_id, "kind": unit.kind, "ts": ts.isoformat(),
                   "angle": angle, "radius_m": unit.radius_m, "capture_id": capture_id}
-    smart = unit.kind == "smart"
 
     with tempfile.TemporaryDirectory(prefix="pivoteye-") as tmp:
         tmp = Path(tmp)
         files = {"color": tmp / f"{capture_id}-color.jpg"}
         devices["camera"].capture(files["color"])
-        if smart:
-            files["nir"] = tmp / f"{capture_id}-nir.jpg"
-            devices["nir_camera"].capture(files["nir"])
-            thermal = np.asarray(devices["thermal"].read_c(), dtype=np.float32)
-            files["thermal"] = tmp / f"{capture_id}-thermal.npy"
-            np.save(files["thermal"], thermal)
-            ndvi_mean, cover = _smart_indices(files["color"], files["nir"])
-            canopy_c = float(thermal.mean())
-            try:
-                air_c, rh = devices["air"].read()
-            except Exception:
-                log.exception("air sensor read failed")
-                air_c = rh = None
-            meta.update(ndvi_mean=ndvi_mean, canopy_cover_pct=cover, canopy_c=canopy_c,
-                        air_c=air_c, rh=rh,
-                        cwsi=None if air_c is None else compute_cwsi(canopy_c, air_c, rh))
-        for image, path in files.items():
+        if unit.kind == "smart":
+            meta.update(_smart_capture(capture_id, tmp, files, devices))
+        for image, path in files.items():  # color first: it is queued before nir/thermal
             outbox.add(path, {**meta, "image": image})
 
     state["last_capture_ts"] = now
     if angle is not None:
         state["last_angle"] = angle
     return True
+
+
+def _smart_capture(capture_id: str, tmp: Path, files: dict, devices: dict) -> dict:
+    """NIR + thermal + air for a smart unit; a failing device only drops its own image."""
+    nir_path = tmp / f"{capture_id}-nir.jpg"
+    if _try("NIR capture", lambda: devices["nir_camera"].capture(nir_path) or True):
+        files["nir"] = nir_path
+    thermal = _try("thermal read",
+                   lambda: np.asarray(devices["thermal"].read_c(), dtype=np.float32))
+    if thermal is not None:
+        files["thermal"] = tmp / f"{capture_id}-thermal.npy"
+        np.save(files["thermal"], thermal)
+
+    ndvi_mean = cover = None
+    if "nir" in files:
+        res = _try("NDVI", lambda: _smart_indices(files["color"], files["nir"]))
+        if res is not None:
+            ndvi_mean, cover = res
+    # canopy is the cooler part of the frame; hot soil would pull a plain mean up
+    canopy_c = float(np.percentile(thermal, 25)) if thermal is not None else None
+    air = _try("air sensor read", devices["air"].read)
+    air_c, rh = air if air is not None else (None, None)
+    cwsi = None
+    if canopy_c is not None and air_c is not None and cover is not None             and cover >= MIN_COVER_FOR_CWSI:
+        cwsi = compute_cwsi(canopy_c, air_c, rh)
+    return dict(ndvi_mean=ndvi_mean, canopy_cover_pct=cover, canopy_c=canopy_c,
+                air_c=air_c, rh=rh, cwsi=cwsi)
 
 
 def make_sender(hub_url: str, client: httpx.Client | None = None):
@@ -134,11 +167,19 @@ def make_sender(hub_url: str, client: httpx.Client | None = None):
 
 
 def build_devices(unit: UnitConfig, cfg: FarmConfig) -> dict:
+    """Only the end-tower smart unit has GPS; every other moving unit asks the hub.
+    Traps are stationary and need no angle."""
     from pivoteye.node import hardware as hw
+    if unit.kind == "trap":
+        return {"camera": hw.PiCamera(0)}
+    if unit.unit_id == end_tower_id(cfg):
+        angle = hw.GpsAngle(cfg.center_lat, cfg.center_lon)
+    else:
+        angle = hw.HubAngle(cfg.hub_url)
     if unit.kind == "smart":
         return {"camera": hw.PiCamera(0), "nir_camera": hw.PiCamera(1), "thermal": hw.Lepton(),
-                "air": hw.SHT45(), "angle": hw.GpsAngle(cfg.center_lat, cfg.center_lon)}
-    return {"camera": hw.PiCamera(0), "angle": hw.HubAngle(cfg.hub_url)}
+                "air": hw.SHT45(), "angle": angle}
+    return {"camera": hw.PiCamera(0), "angle": angle}
 
 
 def main(argv: list[str] | None = None) -> None:

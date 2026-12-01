@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 import time
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 
 import numpy as np
@@ -135,18 +136,31 @@ class GpsAngle:
 
 
 class HubAngle:
-    """Cheap units: latest angle from the end-tower unit, via the hub."""
+    """Units without GPS: latest angle from the end-tower unit, via the hub.
 
-    def __init__(self, hub_url: str):
+    An angle older than max_age_s is ignored (None), so the caller's time-based
+    fallback applies instead of shooting on a stale position.
+    """
+
+    def __init__(self, hub_url: str, max_age_s: float = 300.0):
         self.url = f"{hub_url.rstrip('/')}/api/angle"
+        self.max_age = timedelta(seconds=max_age_s)
 
     def angle(self) -> float | None:
         import httpx
         try:
             r = httpx.get(self.url, timeout=3.0)
             r.raise_for_status()
-            a = r.json().get("angle")
-            return None if a is None else float(a)
+            body = r.json()
+            a, ts = body.get("angle"), body.get("ts")
+            if a is None or not ts:
+                return None
+            when = datetime.fromisoformat(str(ts))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=UTC)
+            if datetime.now(UTC) - when > self.max_age:
+                return None
+            return float(a)
         except Exception:
             return None
 
