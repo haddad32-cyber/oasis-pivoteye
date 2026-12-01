@@ -68,3 +68,14 @@ def test_other_pass_ignored_and_rerun_idempotent(tmp_path):
     aggregate_pass(con, 1, 10)
     ring, sector = cell_of(10, 55, 10)
     assert abs(rows(con)[(ring, sector, "cwsi")] - 0.6) < 1e-9
+
+
+def test_non_finite_values_skipped(tmp_path):
+    con = make(tmp_path)
+    add(con, "a", "capA", "color", 10, 55, {"cwsi": float("nan"), "ndvi_mean": 0.6})
+    add(con, "b", "capB", "color", 10.1, 55.5, {"cwsi": 0.2, "ndvi_mean": float("inf")})
+    aggregate_pass(con, 1, 10)
+    got = rows(con)
+    ring, sector = cell_of(10, 55, 10)
+    assert got[(ring, sector, "cwsi")] == 0.2
+    assert got[(ring, sector, "ndvi")] == 0.6

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections import defaultdict
 from pathlib import Path
@@ -47,7 +48,7 @@ def aggregate_pass(db: sqlite3.Connection | Path | str, pass_id: int, cell_m: fl
             ring, sector = cell_of(row[1], row[2], cell_m)
             for mkey, name in METRICS.items():
                 v = meta.get(mkey)
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                     sums[(ring, sector, name)].append(float(v))
         with con:
             con.execute("DELETE FROM cells WHERE pass_id=?", (pass_id,))
