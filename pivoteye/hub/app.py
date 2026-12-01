@@ -274,14 +274,28 @@ def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path,
     return app
 
 
-def _app_from_env() -> FastAPI | None:
+def app_from_env() -> FastAPI:
+    """Build the hub from PIVOTEYE_CONFIG / PIVOTEYE_DB / PIVOTEYE_DATA (systemd service)."""
     cfg_path = os.environ.get("PIVOTEYE_CONFIG", "farm.yaml")
-    if not Path(cfg_path).exists():
-        return None
+    if not Path(cfg_path).is_file():
+        raise RuntimeError(
+            f"PivotEye hub: farm config not found at {cfg_path!r}; set PIVOTEYE_CONFIG to "
+            "the farm.yaml path (see docs/INSTALL.md)")
     return create_app(load_config(cfg_path),
                       Path(os.environ.get("PIVOTEYE_DB", "data/hub.db")),
                       Path(os.environ.get("PIVOTEYE_DATA", "data")),
                       start_worker=True)
 
 
-app = _app_from_env()
+_ENV_APP: FastAPI | None = None
+
+
+def __getattr__(name: str):
+    """`pivoteye.hub.app:app` is built on first access, so importing this module (tests,
+    tools) needs no config, while the service fails loudly if the config is missing."""
+    global _ENV_APP
+    if name == "app":
+        if _ENV_APP is None:
+            _ENV_APP = app_from_env()
+        return _ENV_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

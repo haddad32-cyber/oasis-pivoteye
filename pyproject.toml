@@ -24,8 +24,11 @@ dev = ["pytest"]
 ai = ["onnxruntime"]
 node-hw = ["picamera2", "spidev", "smbus2", "pyserial"]
 
-[tool.setuptools]
-packages = ["pivoteye"]
+[tool.setuptools.packages.find]
+include = ["pivoteye*"]
+
+[tool.setuptools.package-data]
+"pivoteye.hub" = ["templates/*", "static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
