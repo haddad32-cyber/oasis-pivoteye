@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.11, pytest, numpy, OpenCV (headless), FastAPI + Uvicorn + Jinja2, SQLite, httpx, PyYAML, astral (sunrise/sunset), Leaflet.js; on devices: Raspberry Pi OS Lite (64-bit), `picamera2`, FLIR Lepton via `pylepton`-style SPI read, systemd.
 
-**Spec:** `G:\My Drive\Oasis-Agritech\PivotEye\2026-12-01-pivoteye-simple-design.md`
+**Spec:** `G:\My Drive\oasisagritech.org\Documents\Oasis-Agritech\PivotEye\2026-12-01-pivoteye-simple-design.md`
 
 **Code location:** a git repo at `C:\Users\hadda\code\pivoteye` (outside Google Drive — Drive sync corrupts git folders). All paths below are relative to that repo.
 

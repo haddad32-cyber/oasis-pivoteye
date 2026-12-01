@@ -67,7 +67,7 @@ Starter kit ≈ $1,730–2,420; full 450 m pivot ≈ $6,450–9,080.
 - Drumline is a separate overlay Worker on the same domain that rewrites `products.json` and
   `home.js`. Keep the string `const visuals = {` intact in the site's `home.js`.
 - GitHub link list: `haddad32-cyber/oasisagritech-website` (README only).
-- Owner's notes and the shelved product design: `G:\My Drive\Oasis-Agritech\PivotEye\`.
+- Owner's notes and the shelved product design: `G:\My Drive\oasisagritech.org\Documents\Oasis-Agritech\PivotEye\`.
 
 ## Conventions
 
