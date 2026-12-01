@@ -223,6 +223,12 @@ def test_fake_season_shows_ring_and_patch(tmp_path):
     assert any(s["kind"] == "ring" and s["metric"] == "cwsi" for s in spots)
     assert any(s["metric"] == "disease_score" and s["kind"] == "patch" for s in spots)
     assert client.get("/api/water/today").json()["available"] is True
+    # sparse like the real system: CWSI/NDVI only on the 3 smart-unit rings
+    con = hubdb.connect(db)
+    cw_rings = {r[0] for r in con.execute("SELECT DISTINCT ring FROM cells WHERE metric='cwsi'")}
+    nd_rings = {r[0] for r in con.execute("SELECT DISTINCT ring FROM cells WHERE metric='ndvi'")}
+    con.close()
+    assert cw_rings == nd_rings == {10, 25, 40}
 
 
 def _add_weather(db):
@@ -247,8 +253,8 @@ def test_water_need_layer_on_fake_season(tmp_path):
     assert gj["message"] is None and len(gj["features"]) > 1000
     vals = {(f["properties"]["ring"], f["properties"]["sector"]): f["properties"]["value"]
             for f in gj["features"]}
-    dry = [v for (r, _), v in vals.items() if r == 20]       # dry ring (cwsi 0.9)
-    normal = [v for (r, _), v in vals.items() if r == 10]
+    dry = [v for (r, _), v in vals.items() if r == 25]       # dry ring (cwsi 0.9), smart-2
+    normal = [v for (r, _), v in vals.items() if r == 10]    # smart-1 ring, normal cwsi
     assert min(dry) == round(mm * 1.5, 1)                   # clipped at 1.5x
     assert all(abs(v - mm) <= 0.05 * mm for v in normal)   # cwsi noise is +-0.03
     assert all(v == round(v, 1) for v in vals.values())

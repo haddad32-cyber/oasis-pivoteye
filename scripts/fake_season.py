@@ -2,9 +2,12 @@
 
     python scripts/fake_season.py --config farm.example.yaml --db data/hub.db --data data
 
-One pass of synthetic captures covers the whole field, with a late-blight patch
-(about 3x3 cells) and a dry ring (high CWSI on one ring), plus 8 days of hourly
-weather, a soil reading and a week of trap counts.
+One pass of synthetic captures covers the whole field. Like the real system,
+water stress (CWSI), vigour (NDVI) and canopy cover exist only on the rings of
+the 3 smart units; every ring has colour photos with disease/pest scores. There
+is a late-blight patch (about 3x3 cells, on cheap-camera rings) and a dry ring
+(high CWSI on the middle smart unit's ring), plus 8 days of hourly weather, a
+soil reading and a week of trap counts.
 """
 from __future__ import annotations
 
@@ -27,7 +30,6 @@ from pivoteye.hub import db  # noqa: E402
 from pivoteye.hub.grid import aggregate_pass  # noqa: E402
 
 PATCH_BEARING, PATCH_RADIUS_M = 120.0, 310.0     # blight patch centre
-DRY_RING_M = 205.0                               # dry ring radius
 
 
 def _placeholder(path: Path) -> None:
@@ -48,35 +50,45 @@ def build_season(cfg: FarmConfig, db_path: Path, data_dir: Path, seed: int = 7) 
         con.execute("INSERT OR REPLACE INTO passes VALUES(1,?,?,?,?,?)",
                     (db.iso(now - timedelta(hours=2)), 0.0, 360.0, 359.0, db.iso(now)))
         rings = int(cfg.pivot_length_m // cfg.cell_m)
+        smart = sorted((u for u in cfg.units if u.kind == "smart"), key=lambda u: u.radius_m)
+        cheap = [u for u in cfg.units if u.kind == "cheap"] or smart
+        smart_ring = {int(u.radius_m // cfg.cell_m): u.unit_id for u in smart}
+        dry_ring = int(smart[len(smart) // 2].radius_m // cfg.cell_m) if smart else -1
         n = patch = dry = 0
         for ring in range(rings):
             count = sectors_in_ring(ring)
             radius = (ring + 0.5) * cfg.cell_m
+            if ring in smart_ring:
+                unit, kind = smart_ring[ring], "smart"
+            else:
+                unit = min(cheap, key=lambda u: abs(u.radius_m - radius)).unit_id
+                kind = "cheap"
             for sector in range(count):
                 angle = (sector + 0.5) / count * 360.0
                 d_ang = abs((angle - PATCH_BEARING + 180) % 360 - 180)
                 in_patch = (abs(radius - PATCH_RADIUS_M) <= 1.5 * cfg.cell_m
                             and math.radians(d_ang) * radius <= 1.5 * cfg.cell_m)
-                in_dry = abs(radius - DRY_RING_M) < cfg.cell_m / 2
+                in_dry = ring == dry_ring
                 patch += in_patch
                 dry += in_dry
                 meta = {
-                    "unit_id": "smart-fake", "kind": "smart", "capture_id": f"fake-{n}",
+                    "unit_id": unit, "kind": kind, "capture_id": f"fake-{n}",
                     "image": "color", "ts": db.iso(now),
-                    "cwsi": (0.9 if in_dry else 0.3) + rng.uniform(-0.03, 0.03),
-                    "ndvi_mean": 0.72 + rng.uniform(-0.03, 0.03),
-                    "canopy_cover_pct": 65.0 + rng.uniform(-3, 3),
                     "disease_score": (0.9 if in_patch else 0.04) + rng.uniform(0, 0.02),
                     "pest_score": rng.uniform(0, 0.02), "flowers": 0, "processed": True,
                 }
+                if kind == "smart":
+                    meta.update(cwsi=(0.9 if in_dry else 0.3) + rng.uniform(-0.03, 0.03),
+                                ndvi_mean=0.72 + rng.uniform(-0.03, 0.03),
+                                canopy_cover_pct=65.0 + rng.uniform(-3, 3))
                 if in_patch:
                     meta["detections"] = [{"label": "late_blight", "score": 0.9,
                                            "box": [4, 4, 30, 30], "suspected": True,
                                            "crop": None}]
                 con.execute(
-                    "INSERT INTO photos(id,unit_id,kind,ts,angle,radius_m,pass_id,path,meta_json)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)",
-                    (f"fake-{n}-color", "smart-fake", "smart", db.iso(now), angle, radius, 1,
+                    "INSERT INTO photos(id,unit_id,kind,ts,angle,radius_m,pass_id,path,meta_json,"
+                    "image,processed) VALUES(?,?,?,?,?,?,?,?,?,'color',1)",
+                    (f"fake-{n}-color", unit, kind, db.iso(now), angle, radius, 1,
                      str(img_path), json.dumps(meta)))
                 n += 1
         # hourly weather, last 8 days: hot dry days, humid nights
