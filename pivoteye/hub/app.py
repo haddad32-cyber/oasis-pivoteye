@@ -1,0 +1,167 @@
+"""Hub HTTP API: photo upload, angle, weather and soil ingest."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+from datetime import datetime, UTC
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel
+
+from pivoteye.config import FarmConfig, load_config
+from pivoteye.hub import db
+from pivoteye.hub.passes import PassState, assign_pass
+
+_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+_REQUIRED = ("unit_id", "kind", "ts", "capture_id", "image")
+
+
+def end_tower_id(cfg: FarmConfig) -> str | None:
+    smart = [u for u in cfg.units if u.kind == "smart"]
+    return max(smart, key=lambda u: u.radius_m).unit_id if smart else None
+
+
+def _float(v) -> float | None:
+    try:
+        return float(v) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_pass(con: sqlite3.Connection, is_end_tower: bool, angle, ts: datetime) -> int:
+    latest = db.latest_pass(con)
+    if is_end_tower and (latest is None or ts >= latest[0].last_ts):
+        prev, start_ts = latest if latest else (None, ts)
+        new = assign_pass(prev, angle, ts)
+        if prev is None or new.pass_id != prev.pass_id:
+            start_ts = ts
+        db.save_pass(con, new, start_ts)
+        return new.pass_id
+    found = db.pass_at(con, ts)
+    if found is not None:
+        return found
+    if latest is not None:  # photo predates every known pass: attach to the first
+        return con.execute("SELECT MIN(pass_id) FROM passes").fetchone()[0]
+    db.save_pass(con, PassState(1, None, 0.0, None, ts), ts)
+    return 1
+
+
+class SoilReading(BaseModel):
+    probe_id: str
+    vwc_pct: float
+    ts: str | None = None
+
+
+def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path) -> FastAPI:
+    db_path, data_dir = Path(db_path), Path(data_dir)
+    db.init_db(db_path)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    end_tower = end_tower_id(cfg)
+    lock = threading.Lock()  # serialises pass bookkeeping across worker threads
+    app = FastAPI(title="PivotEye hub")
+
+    @app.post("/api/upload", status_code=201)
+    async def upload(file: UploadFile = File(...), meta: str = Form(...)):
+        try:
+            m = json.loads(meta)
+            missing = [k for k in _REQUIRED if m.get(k) in (None, "")]
+            if not isinstance(m, dict) or missing:
+                raise ValueError(f"missing {missing}")
+            ts = db.parse_ts(str(m["ts"]))
+        except (ValueError, TypeError, AttributeError) as e:
+            raise HTTPException(422, f"bad meta: {e}")
+        photo_id = _SAFE.sub("_", f"{m['capture_id']}-{m['image']}")
+        content = await file.read()
+        ext = ".npy" if m["image"] == "thermal" else (Path(file.filename or "").suffix or ".jpg")
+        path = data_dir / "photos" / ts.strftime("%Y-%m-%d") / f"{photo_id}{_SAFE.sub('', ext)}"
+        angle = _float(m.get("angle"))
+        with lock:
+            con = db.connect(db_path)
+            try:
+                if con.execute("SELECT 1 FROM photos WHERE id=?", (photo_id,)).fetchone():
+                    return {"id": photo_id, "duplicate": True}
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                pass_id = _resolve_pass(con, m["unit_id"] == end_tower, angle, ts)
+                con.execute(
+                    "INSERT INTO photos(id,unit_id,kind,ts,angle,radius_m,pass_id,path,meta_json)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)",
+                    (photo_id, str(m["unit_id"]), str(m["kind"]), db.iso(ts), angle,
+                     _float(m.get("radius_m")), pass_id, str(path), json.dumps(m)))
+                con.commit()
+            finally:
+                con.close()
+        return {"id": photo_id, "pass_id": pass_id}
+
+    @app.get("/api/angle")
+    def angle():
+        con = db.connect(db_path)
+        try:
+            row = con.execute(
+                "SELECT angle, ts FROM photos WHERE unit_id=? AND angle IS NOT NULL"
+                " ORDER BY ts DESC LIMIT 1", (end_tower,)).fetchone()
+        finally:
+            con.close()
+        return {"angle": row["angle"], "ts": row["ts"]} if row else {"angle": None, "ts": None}
+
+    @app.post("/api/weather", response_class=PlainTextResponse)
+    async def weather(request: Request):
+        form = await request.form()
+        raw = str(form.get("dateutc") or "")
+        try:
+            ts = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        except ValueError:
+            ts = datetime.now(UTC)
+        tempf, humidity = _float(form.get("tempf")), _float(form.get("humidity"))
+        wind, solar = _float(form.get("windspeedmph")), _float(form.get("solarradiation"))
+        rain = _float(form.get("rainratein"))
+        if rain is None:
+            rain = _float(form.get("hourlyrainin"))
+        con = db.connect(db_path)
+        try:
+            con.execute(
+                "INSERT INTO weather(ts,temp_c,rh,wind_ms,solar_wm2,rain_mm) VALUES(?,?,?,?,?,?)",
+                (db.iso(ts),
+                 None if tempf is None else (tempf - 32) * 5 / 9,
+                 humidity,
+                 None if wind is None else wind * 0.44704,
+                 solar,
+                 None if rain is None else rain * 25.4))
+            con.commit()
+        finally:
+            con.close()
+        return "OK"
+
+    @app.post("/api/soil", status_code=201)
+    def soil(r: SoilReading):
+        try:
+            ts = db.parse_ts(r.ts) if r.ts else datetime.now(UTC)
+        except ValueError:
+            raise HTTPException(422, "bad ts")
+        con = db.connect(db_path)
+        try:
+            con.execute("INSERT INTO soil(ts,probe_id,vwc_pct) VALUES(?,?,?)",
+                        (db.iso(ts), r.probe_id, r.vwc_pct))
+            con.commit()
+        finally:
+            con.close()
+        return {"ok": True}
+
+    return app
+
+
+def _app_from_env() -> FastAPI | None:
+    cfg_path = os.environ.get("PIVOTEYE_CONFIG", "farm.yaml")
+    if not Path(cfg_path).exists():
+        return None
+    return create_app(load_config(cfg_path),
+                      Path(os.environ.get("PIVOTEYE_DB", "data/hub.db")),
+                      Path(os.environ.get("PIVOTEYE_DATA", "data")))
+
+
+app = _app_from_env()
