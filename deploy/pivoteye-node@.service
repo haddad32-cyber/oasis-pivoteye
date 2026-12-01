@@ -1,0 +1,12 @@
+[Unit]
+Description=PivotEye node agent (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/pivoteye/.venv/bin/python -m pivoteye.node.agent --config /etc/pivoteye/farm.yaml --unit %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

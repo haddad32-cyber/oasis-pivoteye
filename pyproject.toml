@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+node-hw = ["picamera2", "spidev", "smbus2", "pyserial"]
 
 [tool.setuptools]
 packages = ["pivoteye"]
