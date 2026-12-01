@@ -111,3 +111,33 @@ def test_gps_step_rule(tmp_path):
     assert run_once(far, state, dev, box, DAY, cfg=CFG)
     assert not run_once(far, state, dev, box, DAY + timedelta(seconds=10), cfg=CFG)
     assert run_once(far, state, dev, box, DAY + timedelta(seconds=20), cfg=CFG)  # 2 deg ~ 14 m
+
+
+def _sender(handler):
+    import httpx
+    from pivoteye.node.agent import make_sender
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    return make_sender("http://hub.local:8000", client)
+
+
+def test_make_sender_status_and_errors(tmp_path):
+    import httpx
+    f = tmp_path / "a.jpg"
+    f.write_bytes(b"x")
+    seen = {}
+
+    def ok(req):
+        seen["url"] = str(req.url)
+        seen["body"] = req.read()
+        return httpx.Response(201)
+
+    assert _sender(ok)(f, {"unit_id": "u"}) is True
+    assert seen["url"] == "http://hub.local:8000/api/upload"
+    assert b'name="file"' in seen["body"] and b'name="meta"' in seen["body"]
+    assert _sender(lambda r: httpx.Response(500))(f, {}) is False
+    assert _sender(lambda r: httpx.Response(200))(f, {}) is False
+
+    def boom(req):
+        raise httpx.ConnectError("down")
+
+    assert _sender(boom)(f, {}) is False

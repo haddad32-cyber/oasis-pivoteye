@@ -117,7 +117,7 @@ def run_once(unit: UnitConfig, state: dict, devices: dict, outbox: Outbox,
 
 
 def make_sender(hub_url: str, client: httpx.Client | None = None):
-    client = client or httpx.Client(timeout=30.0)
+    client = client or httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0))
 
     def send(path: Path, meta: dict) -> bool:
         try:
@@ -151,12 +151,19 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
 
     cfg = load_config(args.config)
-    unit = next(u for u in cfg.units if u.unit_id == args.unit)
-    devices = build_devices(unit, cfg)
+    unit = next((u for u in cfg.units if u.unit_id == args.unit), None)
+    if unit is None:
+        known = ", ".join(u.unit_id for u in cfg.units)
+        raise SystemExit(f"unknown unit {args.unit!r}; known units: {known}")
+    try:
+        devices = build_devices(unit, cfg)
+    except Exception:
+        log.exception("could not initialise devices for %s", unit.unit_id)
+        raise SystemExit(1)
     outbox = Outbox(Path(args.outbox), int(args.max_gb * 1e9))
     send = make_sender(cfg.hub_url)
     state: dict = {}
-    last_flush = 0.0
+    last_flush = -60.0
     while True:
         try:
             run_once(unit, state, devices, outbox, datetime.now(UTC), cfg=cfg)

@@ -10,6 +10,48 @@ import numpy as np
 from pivoteye.geo import bearing_deg
 
 
+LEPTON_PKT = 164
+LEPTON_W, LEPTON_H, LEPTON_SEG_LINES = 160, 120, 60
+
+
+def assemble_lepton_frame(packets) -> np.ndarray | None:
+    """Build a 120x160 degC frame from Lepton 3.5 VoSPI packets, or None.
+
+    Packet (80 pixels = half a row): 2 ID bytes (byte0 low nibble 0xF = discard; line number in byte1;
+    on line 20 of a segment byte0 bits 4-6 hold the segment number 1-4, 0 =
+    invalid), 2 CRC bytes, 160 payload bytes (80 x u16). A segment's 60 lines are buffered
+    until line 59 and only written if line 20 gave a valid number and no line
+    was missing; incomplete or invalid segments are dropped.
+    """
+    frame = np.zeros((LEPTON_H, LEPTON_W), dtype=np.float32)
+    done: set[int] = set()
+    buf: dict[int, bytes] = {}
+    seg = 0
+    for pkt in packets:
+        if len(pkt) < LEPTON_PKT or pkt[0] & 0x0F == 0x0F:
+            continue
+        line = pkt[1]
+        if line >= LEPTON_SEG_LINES:
+            continue
+        if line == 0:
+            buf, seg = {}, 0
+        buf[line] = pkt[4:]
+        if line == 20:
+            seg = (pkt[0] >> 4) & 0x7
+        if line == LEPTON_SEG_LINES - 1:
+            if 1 <= seg <= 4 and len(buf) == LEPTON_SEG_LINES:
+                for ln, payload in buf.items():
+                    raw = np.frombuffer(payload, dtype=">u2")
+                    row = (seg - 1) * (LEPTON_SEG_LINES // 2) + ln // 2
+                    col = (ln % 2) * 80  # each packet carries half a row
+                    frame[row, col:col + 80] = raw / 100.0 - 273.15
+                done.add(seg)
+                if len(done) == 4:
+                    return frame
+            buf, seg = {}, 0
+    return None
+
+
 class PiCamera:
     def __init__(self, index: int = 0):
         from picamera2 import Picamera2
@@ -23,8 +65,6 @@ class PiCamera:
 
 class Lepton:
     """FLIR Lepton 3.5 (160x120 radiometric) over SPI; centi-Kelvin -> C."""
-    W, H, PKT, SEG_LINES = 160, 120, 164, 60
-
     def __init__(self, bus: int = 0, device: int = 0):
         import spidev
         self._spi = spidev.SpiDev()
@@ -32,30 +72,14 @@ class Lepton:
         self._spi.max_speed_hz = 10_000_000
         self._spi.mode = 0b11
 
+    def _packets(self, timeout_s: float = 10.0):
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            yield bytes(self._spi.readbytes(LEPTON_PKT))
+
     def read_c(self) -> np.ndarray:
-        # Lepton 3.5 sends 4 segments of 60 lines; each packet is 164 bytes
-        # (2 ID bytes, 2 CRC bytes, 160 payload bytes). Line 20 of a segment
-        # carries the segment number in the top bits of byte 0.
-        frame = np.zeros((self.H, self.W), dtype=np.float32)
-        done: set[int] = set()
-        seg = 0
-        deadline = time.monotonic() + 10
-        while len(done) < 4 and time.monotonic() < deadline:
-            pkt = bytes(self._spi.readbytes(self.PKT))
-            if pkt[0] & 0x0F == 0x0F:  # discard packet
-                continue
-            line = pkt[1]
-            if line >= self.SEG_LINES:
-                continue
-            if line == 20:
-                seg = (pkt[0] >> 4) & 0x7
-            if not 1 <= seg <= 4:
-                continue
-            raw = np.frombuffer(pkt[4:], dtype=">u2")
-            frame[(seg - 1) * self.SEG_LINES + line] = raw / 100.0 - 273.15
-            if line == self.SEG_LINES - 1:
-                done.add(seg)
-        if len(done) < 4:
+        frame = assemble_lepton_frame(self._packets())
+        if frame is None:
             raise TimeoutError("Lepton frame incomplete")
         return frame
 
