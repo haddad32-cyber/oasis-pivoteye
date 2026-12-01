@@ -1,0 +1,53 @@
+# PivotEye farm configuration (example)
+center_lat: 30.4
+center_lon: 30.2
+elevation_m: 30
+pivot_length_m: 450
+tower_radii_m: [55, 110, 165, 220, 275, 330, 385, 440]
+cell_m: 10
+hub_url: http://hub.local:8000
+mm_at_100pct: 4.0
+planting_date: 2026-10-15
+units:
+  - {unit_id: smart-1, kind: smart, radius_m: 100}
+  - {unit_id: smart-2, kind: smart, radius_m: 250}
+  - {unit_id: smart-3, kind: smart, radius_m: 400}
+  - {unit_id: cheap-01, kind: cheap, radius_m: 12}
+  - {unit_id: cheap-02, kind: cheap, radius_m: 24}
+  - {unit_id: cheap-03, kind: cheap, radius_m: 36}
+  - {unit_id: cheap-04, kind: cheap, radius_m: 48}
+  - {unit_id: cheap-05, kind: cheap, radius_m: 60}
+  - {unit_id: cheap-06, kind: cheap, radius_m: 72}
+  - {unit_id: cheap-07, kind: cheap, radius_m: 84}
+  - {unit_id: cheap-08, kind: cheap, radius_m: 96}
+  - {unit_id: cheap-09, kind: cheap, radius_m: 108}
+  - {unit_id: cheap-10, kind: cheap, radius_m: 120}
+  - {unit_id: cheap-11, kind: cheap, radius_m: 132}
+  - {unit_id: cheap-12, kind: cheap, radius_m: 144}
+  - {unit_id: cheap-13, kind: cheap, radius_m: 156}
+  - {unit_id: cheap-14, kind: cheap, radius_m: 168}
+  - {unit_id: cheap-15, kind: cheap, radius_m: 180}
+  - {unit_id: cheap-16, kind: cheap, radius_m: 192}
+  - {unit_id: cheap-17, kind: cheap, radius_m: 204}
+  - {unit_id: cheap-18, kind: cheap, radius_m: 216}
+  - {unit_id: cheap-19, kind: cheap, radius_m: 228}
+  - {unit_id: cheap-20, kind: cheap, radius_m: 240}
+  - {unit_id: cheap-21, kind: cheap, radius_m: 252}
+  - {unit_id: cheap-22, kind: cheap, radius_m: 264}
+  - {unit_id: cheap-23, kind: cheap, radius_m: 276}
+  - {unit_id: cheap-24, kind: cheap, radius_m: 288}
+  - {unit_id: cheap-25, kind: cheap, radius_m: 300}
+  - {unit_id: cheap-26, kind: cheap, radius_m: 312}
+  - {unit_id: cheap-27, kind: cheap, radius_m: 324}
+  - {unit_id: cheap-28, kind: cheap, radius_m: 336}
+  - {unit_id: cheap-29, kind: cheap, radius_m: 348}
+  - {unit_id: cheap-30, kind: cheap, radius_m: 360}
+  - {unit_id: cheap-31, kind: cheap, radius_m: 372}
+  - {unit_id: cheap-32, kind: cheap, radius_m: 384}
+  - {unit_id: cheap-33, kind: cheap, radius_m: 396}
+  - {unit_id: cheap-34, kind: cheap, radius_m: 408}
+  - {unit_id: cheap-35, kind: cheap, radius_m: 420}
+  - {unit_id: cheap-36, kind: cheap, radius_m: 432}
+  - {unit_id: cheap-37, kind: cheap, radius_m: 444}
+  - {unit_id: trap-1, kind: trap, radius_m: 0}
+  - {unit_id: trap-2, kind: trap, radius_m: 0}

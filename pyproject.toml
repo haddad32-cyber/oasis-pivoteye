@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pivoteye"
+version = "0.1.0"
+description = "Cheap pivot-mounted crop-scanning system"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy",
+  "opencv-python-headless",
+  "fastapi",
+  "uvicorn",
+  "jinja2",
+  "python-multipart",
+  "httpx",
+  "pyyaml",
+  "astral",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["pivoteye"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
