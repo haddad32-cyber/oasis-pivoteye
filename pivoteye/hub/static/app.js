@@ -97,6 +97,7 @@
       $("stage").textContent = S.stage + ": " + w.stage_label + (w.stage_estimated ? " *" : "");
       var s = '<div class="big">' + esc(fmt(S.water_give, { mm: w.mm })) + "</div>";
       if (w.pivot_percent) { s += "<div>" + esc(fmt(S.water_pivot, { pct: w.pivot_percent })) + "</div>"; }
+      if (w.run_hours) { s += "<div>" + esc(fmt(S.water_run_hours, { h: w.run_hours })) + "</div>"; }
       s += '<div class="muted">' + esc(S.stage + ": " + w.stage_label) + " · ET0 " + w.et0 + " · Kc " + w.kc + "</div>";
       s += '<div class="muted">' + esc(w.reason) + "</div>";
       $("water").innerHTML = s;

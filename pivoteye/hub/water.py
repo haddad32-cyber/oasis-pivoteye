@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from pivoteye.hub.i18n import t
 from pivoteye.hub.stages import Stage
 
 _GSC = 0.0820            # solar constant, MJ m-2 min-1
@@ -62,6 +63,7 @@ class WaterAdvice:
     mm: float
     pivot_percent: int | None
     reason: str
+    run_hours: float | None = None   # how long one pass takes at pivot_percent
 
 
 def pivot_percent(mm: float, mm_at_100pct: float) -> int | None:
@@ -74,15 +76,26 @@ def pivot_percent(mm: float, mm_at_100pct: float) -> int | None:
 def irrigation_advice(et0: float, kc: float, soil_vwc_pct: float | None,
                       field_capacity_pct: float = 22.0, refill_pct: float = 16.0,
                       efficiency: float = 0.85,
-                      mm_at_100pct: float | None = None) -> WaterAdvice:
-    """How much to apply (mm) and, if the 100%-speed depth is known, the pivot setting."""
+                      mm_at_100pct: float | None = None,
+                      rotation_hours_at_100pct: float | None = None,
+                      lang: str = "en") -> WaterAdvice:
+    """How much to apply (mm) and, if the 100%-speed depth is known, the pivot setting.
+
+    When even 100% speed applies more than the need, the setting stays 100% and the
+    reason says so (R14). run_hours = rotation_hours_at_100pct x 100 / pivot_percent.
+    """
     if soil_vwc_pct is not None and soil_vwc_pct >= field_capacity_pct:
-        return WaterAdvice(0.0, None, "soil wet — no irrigation needed")
+        return WaterAdvice(0.0, None, t("water_reason_wet", lang))
     mm = et0 * kc / efficiency
-    reason = f"crop use {et0 * kc:.1f} mm/day ÷ efficiency"
+    reason = t("water_reason_crop", lang, mm=f"{et0 * kc:.1f}")
     if soil_vwc_pct is not None and soil_vwc_pct < refill_pct:
         mm *= 1.2
-        reason += " +20% — soil below refill point"
+        reason += " " + t("water_reason_refill", lang)
     mm = round(mm, 1)
     pct = pivot_percent(mm, mm_at_100pct) if mm_at_100pct is not None else None
-    return WaterAdvice(mm, pct, reason)
+    if pct is not None and mm < mm_at_100pct:
+        reason += " — " + t("water_reason_skip", lang, m=f"{mm_at_100pct:g}")
+    run_hours = None
+    if pct is not None and rotation_hours_at_100pct is not None:
+        run_hours = round(rotation_hours_at_100pct * 100 / pct, 1)
+    return WaterAdvice(mm, pct, reason, run_hours)

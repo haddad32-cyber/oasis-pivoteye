@@ -343,9 +343,12 @@ def register_dashboard(app: FastAPI, cfg: FarmConfig, db_path: Path, data_dir: P
         stage = estimate_stage(days) if estimated else growth_stage(days, canopy, trend, flowers)
         et0 = et0_fao56(*need, cfg.elevation_m, cfg.center_lat, yesterday.timetuple().tm_yday)
         kc = kc_potato(stage)
-        adv = irrigation_advice(et0, kc, soil, mm_at_100pct=cfg.mm_at_100pct)
+        adv = irrigation_advice(et0, kc, soil, mm_at_100pct=cfg.mm_at_100pct,
+                                rotation_hours_at_100pct=cfg.rotation_hours_at_100pct,
+                                lang=lang)
         reason = adv.reason + (" — " + t("stage_estimated", lang) if estimated else "")
         return {"available": True, "mm": adv.mm, "pivot_percent": adv.pivot_percent,
+                "run_hours": adv.run_hours,
                 "reason": reason, "et0": round(et0, 2), "kc": kc,
                 "stage": stage.value, "stage_label": t("stage_" + stage.value, lang),
                 "stage_estimated": estimated, "soil_vwc_pct": soil,

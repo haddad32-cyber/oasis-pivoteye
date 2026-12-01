@@ -26,6 +26,9 @@ def test_advice_no_soil_data_is_et_based():
     assert a.mm == 5.9  # 5.0 / 0.85
     assert a.pivot_percent == 100  # 10/5.9 -> 170, clipped
     assert "efficiency" in a.reason
+    # R14: one pass at 100% already gives 10 mm > 5.9 mm need -> say so
+    assert "a full pass at 100% applies 10 mm" in a.reason
+    assert "consider skipping a day" in a.reason
 
 
 def test_advice_below_refill_adds_20_percent():
@@ -53,3 +56,30 @@ def test_pivot_percent_clipped():
 
 def test_pivot_percent_zero_mm_is_none():
     assert pivot_percent(0.0, 4.0) is None
+
+
+def test_run_hours_from_rotation_time():
+    a = irrigation_advice(4.25, 1.0, None, mm_at_100pct=2.5, rotation_hours_at_100pct=20)
+    assert a.pivot_percent == 50 and a.run_hours == 40.0
+    full = irrigation_advice(5.0, 1.0, None, mm_at_100pct=10.0, rotation_hours_at_100pct=20)
+    assert full.pivot_percent == 100 and full.run_hours == 20.0
+    assert irrigation_advice(5.0, 1.0, 23.0, mm_at_100pct=4.0,
+                             rotation_hours_at_100pct=20).run_hours is None
+    assert irrigation_advice(5.0, 1.0, None, mm_at_100pct=4.0).run_hours is None
+
+
+def test_no_skip_note_when_need_exceeds_full_pass():
+    a = irrigation_advice(4.25, 1.0, None, mm_at_100pct=2.5)
+    assert "skipping" not in a.reason
+
+
+def test_reason_in_arabic():
+    from pivoteye.hub.i18n import t
+    wet = irrigation_advice(5.0, 1.15, 23.0, mm_at_100pct=4.0, lang="ar")
+    assert wet.reason == t("water_reason_wet", "ar")
+    a = irrigation_advice(5.0, 1.0, 15.0, mm_at_100pct=10.0, lang="ar")
+    assert a.reason.startswith(t("water_reason_crop", "ar", mm="5.0"))
+    assert t("water_reason_refill", "ar") in a.reason
+    assert t("water_reason_skip", "ar", m="10") in a.reason
+    assert all(ord(ch) < 0x600 or ord(ch) > 0x6FF for ch in
+               irrigation_advice(5.0, 1.0, 15.0, mm_at_100pct=10.0).reason)   # en default

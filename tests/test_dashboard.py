@@ -375,3 +375,14 @@ def test_traps_daily_max_and_new_today(tmp_path):
     t = client.get("/api/traps").json()
     assert t["units"]["trap-1"][-1] == 9 and t["units"]["trap-1"][-2] == 4   # max, not sum
     assert t["new_today"] == {"trap-1": 5, "trap-2": 3}     # trap-2 card was replaced
+
+
+def test_water_reason_and_run_hours_in_arabic(env):
+    client, db, _ = env
+    _add_weather(db)
+    ar = client.get("/api/water/today?lang=ar").json()
+    assert ar["available"] is True
+    assert ar["reason"].startswith("استهلاك المحصول")
+    assert ar["run_hours"] == round(CFG.rotation_hours_at_100pct * 100 / ar["pivot_percent"], 1)
+    en = client.get("/api/water/today?lang=en").json()
+    assert en["reason"].startswith("crop use")
