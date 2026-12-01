@@ -153,17 +153,28 @@ def test_startup_recovers_orphans_and_stale_tmp(tmp_path):
     ob.add(_mk(tmp_path, "keep.jpg"), {"n": 1})
     orphan = root / "pending" / "00000000000000000005_lost.jpg"
     orphan.write_bytes(b"photo")
-    (root / "pending" / "00000000000000000006.tmp").write_text("{")
-    (root / "pending" / "00000000000000000007_x.jpg.part").write_bytes(b"half")
+    # crash between move-into-incoming and final rename: only copy of the photo
+    (root / "incoming").mkdir(exist_ok=True)
+    (root / "incoming" / "00000000000000000007_inflight.jpg").write_bytes(b"only copy")
+    # real photos whose own names end in .tmp/.part must never be treated as scratch
+    (root / "pending" / "00000000000000000009_foo.tmp").write_bytes(b"a")
+    (root / "pending" / "00000000000000000010_foo.part").write_bytes(b"b")
+    (root / "pending" / "00000000000000000006.tmp").write_text("{")  # stale sidecar tmp
+    # data whose sidecar is bad: quarantined, then adopted on the SAME startup
+    (root / "pending" / "00000000000000000011_x.jpg").write_bytes(b"c")
+    (root / "pending" / "00000000000000000011.json").write_text("garbage")
+    # sidecar whose data never arrived
     (root / "pending" / "00000000000000000008.json").write_text(
-        '{"meta": {}, "original_name": "g.jpg", "file": "00000000000000000008_g.jpg"}')  # data never arrived
+        '{"meta": {}, "original_name": "g.jpg", "file": "00000000000000000008_g.jpg"}')
     ob2 = _ob(tmp_path)
-    assert not list((root / "pending").glob("*.tmp"))
-    assert not list((root / "pending").glob("*.part"))
+    assert not (root / "pending" / "00000000000000000006.tmp").exists()
     sent = []
-    assert ob2.flush(lambda p, m: sent.append(p.name) or True) == 2
-    assert "00000000000000000005_lost.jpg" in sent  # orphan adopted, not lost
-    assert orphan.exists() is False and (root / "sent" / orphan.name).exists()
+    assert ob2.flush(lambda p, m: sent.append(p.name) or True) == 6
+    assert set(sent) == {
+        "00000000000000000005_lost.jpg", "00000000000000000007_inflight.jpg",
+        "00000000000000000009_foo.tmp", "00000000000000000010_foo.part",
+        "00000000000000000011_x.jpg"} | {n for n in sent if n.endswith("_keep.jpg")}
+    assert (root / "sent" / "00000000000000000007_inflight.jpg").read_bytes() == b"only copy"
 
 
 def test_send_exception_and_bad_sidecar_are_logged(tmp_path, caplog):

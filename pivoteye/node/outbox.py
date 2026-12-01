@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import shutil
@@ -12,6 +13,7 @@ from typing import Callable
 
 log = logging.getLogger(__name__)
 _ID_LEN = 20
+_SIDE_TMP = re.compile(r"^\d{20}\.tmp$")
 
 
 def _id_of(name: str) -> str | None:
@@ -26,7 +28,9 @@ class Outbox:
         self.pending = self.root / "pending"
         self.sent = self.root / "sent"
         self.bad = self.root / "bad"
-        for d in (self.pending, self.sent, self.bad):
+        self.incoming = self.root / "incoming"  # holds the only copy mid-add
+        self.scratch = self.root / "scratch"  # cross-device copies; source still exists
+        for d in (self.pending, self.sent, self.bad, self.incoming, self.scratch):
             d.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._last = 0
@@ -36,7 +40,7 @@ class Outbox:
     # ---- ids ----
     def _seed_counter(self) -> None:
         # keep ids ordered even if the clock went backwards after a reboot
-        for d in (self.pending, self.sent, self.bad):
+        for d in (self.pending, self.sent, self.bad, self.incoming):
             for p in d.iterdir():
                 i = _id_of(p.name)
                 if i is not None:
@@ -72,10 +76,19 @@ class Outbox:
 
     def _recover(self) -> None:
         """Reconcile after a crash/power loss. Never deletes photo data."""
-        for p in self.pending.iterdir():
-            if p.suffix in (".tmp", ".part"):
-                log.warning("outbox: removing stale %s", p.name)
+        for p in self.scratch.iterdir():  # partial copies; the source still exists
+            p.unlink()
+        for p in self.pending.iterdir():  # only our own sidecar scratch files
+            if _SIDE_TMP.match(p.name):
                 p.unlink()
+        for p in sorted(self.incoming.iterdir()):  # sole copy of an interrupted add
+            dest = self.pending / p.name
+            if dest.exists():
+                log.warning("outbox: %s already in pending; leaving %s in incoming", dest.name, p)
+                continue
+            log.warning("outbox: recovering interrupted add %s", p.name)
+            os.replace(p, dest)
+        self._repair_sidecars()
         sides = {p.stem for p in self._sidecars(self.pending)}
         for p in sorted(self.pending.iterdir()):
             i = _id_of(p.name)
@@ -84,7 +97,6 @@ class Outbox:
             log.warning("outbox: adopting sidecar-less file %s", p.name)
             self._write_sidecar(self.pending / f"{i}.json", {
                 "meta": {}, "original_name": p.name[_ID_LEN + 1:], "file": p.name})
-        self._repair_sidecars()
 
     def _repair_sidecars(self) -> None:
         for side in self._sidecars(self.pending):
@@ -113,8 +125,14 @@ class Outbox:
         file = Path(file)
         item_id = self._new_id()
         name = f"{item_id}_{file.name}"  # underscore distinguishes data from sidecar
-        part = self.pending / f"{name}.part"
-        shutil.move(str(file), str(part))
+        part = self.incoming / name  # separate dir: no filename-suffix ambiguity
+        try:
+            os.rename(file, part)
+        except OSError:  # cross-device: copy to scratch, publish, then drop source
+            tmp = self.scratch / name
+            shutil.copy2(file, tmp)
+            os.replace(tmp, part)
+            file.unlink()
         os.replace(part, self.pending / name)
         # sidecar last and atomic: flush only sees complete items; a crash before
         # this leaves a data file that startup recovery adopts.
