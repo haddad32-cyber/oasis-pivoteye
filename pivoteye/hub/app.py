@@ -250,6 +250,12 @@ def create_app(cfg: FarmConfig, db_path: Path, data_dir: Path,
                  None if wind is None else wind * 0.44704,
                  solar,
                  None if rain is None else rain * 25.4))
+            # Ecowitt WH51 soil probes report through the same gateway upload.
+            for n in range(1, 9):
+                vwc = _float(form.get(f"soilmoisture{n}"))
+                if vwc is not None:
+                    con.execute("INSERT INTO soil(ts,probe_id,vwc_pct) VALUES(?,?,?)",
+                                (db.iso(ts), f"wh51-{n}", vwc))
             con.commit()
         finally:
             con.close()

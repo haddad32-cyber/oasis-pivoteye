@@ -4,6 +4,11 @@ PivotEye runs on one office hub (Raspberry Pi 5) and on every camera unit
 (Pi 5 "smart" units, Pi Zero "cheap" units, trap cameras). Everything is
 offline; nodes reach the hub as `hub.local` on the farm LAN.
 
+Parts lists, wiring and the staged build are in `docs/build/`:
+`hub.md` and `smart-unit.md` (bench stage), `cheap-camera.md` and `install.md`
+(on the pivot), `labeling-and-training.md` (season 1). Quick installs:
+`sudo scripts/install_hub.sh` and `sudo scripts/install_node.sh <unit_id>`.
+
 ## 1. Every machine: code and virtualenv
 
 ```sh
@@ -99,4 +104,6 @@ thermal camera and air sensor.
 ## 6. Weather station and soil probes
 
 Point the Ecowitt station's custom upload at `http://hub.local:8000/api/weather`
-(Ecowitt protocol). Soil probes POST JSON to `/api/soil`.
+(Ecowitt protocol). Ecowitt WH51 soil probes paired with the same gateway are
+stored automatically as `wh51-1`, `wh51-2`, … Other soil probes can POST JSON
+to `/api/soil`.

@@ -333,3 +333,14 @@ def test_end_tower_and_trap_angles_untouched(env):
            ts=T0 + timedelta(minutes=1), capture="t")
     assert _angle(db, "t-color") is None
     assert _angle(db, "e2-color") == 20.0
+
+
+def test_weather_upload_also_stores_ecowitt_soil_probes(env):
+    client, db, _ = env
+    r = client.post("/api/weather", data={
+        "dateutc": "2026-12-01 10:00:00", "tempf": "86",
+        "soilmoisture1": "21", "soilmoisture3": "17.5", "soilmoisture2": "bad"})
+    assert r.status_code == 200
+    got = {s["probe_id"]: s["vwc_pct"] for s in rows(db, "SELECT * FROM soil")}
+    assert got == {"wh51-1": 21.0, "wh51-3": 17.5}
+    assert all(s["ts"].startswith("2026-12-01T10:00:00") for s in rows(db, "SELECT * FROM soil"))

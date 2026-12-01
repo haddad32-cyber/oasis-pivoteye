@@ -182,12 +182,34 @@ def build_devices(unit: UnitConfig, cfg: FarmConfig) -> dict:
     return {"camera": hw.PiCamera(0), "angle": angle}
 
 
+class BenchAngle:
+    """Simulated pivot angle for bench tests: advances step_deg on every read."""
+
+    def __init__(self, step_deg: float, start_deg: float = 0.0):
+        self.step = step_deg
+        self.next = start_deg % 360.0
+
+    def angle(self) -> float:
+        a = self.next
+        self.next = (self.next + self.step) % 360.0
+        return a
+
+
+def apply_bench_angle(devices: dict, step_deg: float) -> dict:
+    """Swap the angle source for a BenchAngle when step_deg > 0 (traps have none)."""
+    if step_deg > 0 and "angle" in devices:
+        return {**devices, "angle": BenchAngle(step_deg)}
+    return devices
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--unit", required=True)
     ap.add_argument("--outbox", default="/var/lib/pivoteye/outbox")
     ap.add_argument("--max-gb", type=float, default=8.0)
+    ap.add_argument("--bench-angle-step", type=float, default=0.0,
+                    help="bench test only: simulate the pivot turning this many degrees per 10 s")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
 
@@ -197,7 +219,7 @@ def main(argv: list[str] | None = None) -> None:
         known = ", ".join(u.unit_id for u in cfg.units)
         raise SystemExit(f"unknown unit {args.unit!r}; known units: {known}")
     try:
-        devices = build_devices(unit, cfg)
+        devices = apply_bench_angle(build_devices(unit, cfg), args.bench_angle_step)
     except Exception:
         log.exception("could not initialise devices for %s", unit.unit_id)
         raise SystemExit(1)

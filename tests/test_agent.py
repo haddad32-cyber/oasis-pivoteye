@@ -282,3 +282,19 @@ def test_hub_angle_ignores_stale_angle(monkeypatch):
     assert ha.angle() is None
     reply.update(angle=42.0, ts=None)
     assert ha.angle() is None
+
+
+def test_bench_angle_advances_and_wraps():
+    from pivoteye.node.agent import BenchAngle
+    a = BenchAngle(step_deg=100.0, start_deg=200.0)
+    assert [a.angle() for _ in range(3)] == [200.0, 300.0, 40.0]
+
+
+def test_apply_bench_angle_replaces_angle_device_only_for_moving_units():
+    from pivoteye.node.agent import BenchAngle, apply_bench_angle
+    moving = apply_bench_angle({"camera": "cam", "angle": "gps"}, 2.0)
+    assert isinstance(moving["angle"], BenchAngle) and moving["camera"] == "cam"
+    trap = apply_bench_angle({"camera": "cam"}, 2.0)
+    assert "angle" not in trap
+    unchanged = apply_bench_angle({"camera": "cam", "angle": "gps"}, 0.0)
+    assert unchanged["angle"] == "gps"
