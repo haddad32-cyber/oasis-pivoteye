@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS weather(
 CREATE TABLE IF NOT EXISTS cells(
   pass_id INTEGER, ring INTEGER, sector INTEGER, metric TEXT, value REAL);
 CREATE TABLE IF NOT EXISTS soil(ts TEXT NOT NULL, probe_id TEXT NOT NULL, vwc_pct REAL);
+CREATE TABLE IF NOT EXISTS trap_counts(ts TEXT, unit_id TEXT, count INTEGER);
 """
 
 

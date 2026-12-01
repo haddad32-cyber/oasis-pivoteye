@@ -8,6 +8,8 @@ cell_m: 10
 hub_url: http://hub.local:8000
 mm_at_100pct: 4.0
 planting_date: 2026-10-15
+disease:
+  model_is_field_trained: false   # flip only when late blight precision >= 0.8
 units:
   - {unit_id: smart-1, kind: smart, radius_m: 100}
   - {unit_id: smart-2, kind: smart, radius_m: 250}

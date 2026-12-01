@@ -30,6 +30,7 @@ class FarmConfig:
     planting_date: date
     tower_radii_m: list[float] = field(default_factory=list)
     elevation_m: float = 0.0
+    disease_model_is_field_trained: bool = False
 
 
 def load_config(path: str) -> FarmConfig:
@@ -54,4 +55,6 @@ def load_config(path: str) -> FarmConfig:
         planting_date=planting,
         tower_radii_m=[float(r) for r in raw.get("tower_radii_m", [])],
         elevation_m=float(raw.get("elevation_m", 0.0)),
+        disease_model_is_field_trained=bool(
+            (raw.get("disease") or {}).get("model_is_field_trained", False)),
     )
